@@ -1,0 +1,13 @@
+# build context is gateway/: ship only the package and requirements
+**/__pycache__
+**/*.pyc
+**/*.pyo
+**/.pytest_cache
+**/.hypothesis
+**/.env
+**/.env.*
+**/*.log
+**/mapping.json
+gateway.py
+Dockerfile
+.dockerignore

@@ -1,0 +1,1539 @@
+"""Phase 2 classification (spec 8.1-8.6): hard SAFE rules, hard SECRET rules, evidence points, routing
+into tier S (mask), N (keep) or H (ask Mellum), and the domain decisions for IPs, hosts and PII.
+
+Phase 2 is balanced: precision weighs as much as recall, so ordinary code text ends in tier N cheaply and
+only the real grey zone goes to tier H. Points are hand-set starting values from spec 8.5 (no fitting).
+``classify`` never raises; a candidate whose rules crash is routed to tier H (fail closed later).
+"""
+from __future__ import annotations
+
+import base64
+import binascii
+import ipaddress
+import json
+import re
+from collections import Counter, defaultdict
+
+from . import features as F
+from .model import Candidate, FileInfo, RepoProfile
+from .util import log
+
+S_MIN = 6        # sum >= 6 -> tier S
+N_MAX = 0        # sum <= 0 -> tier N
+HOMOGENEOUS_MIN = 20
+
+DOMAIN_KINDS = ("ip", "cidr", "host", "email", "phone", "iban", "address", "person")
+# SAFE rules that beat every SECRET rule (spec 8.1 / 8.9: placeholder and public example win)
+STRONG_SAFE = frozenset({"placeholder", "example", "low_complexity", "password_hash", "encrypted",
+                         "public_key", "public_token", "harmless_decoded"})
+# SECRET rules that beat the remaining ("soft") SAFE rules
+STRUCTURAL_SECRET = frozenset({"token_format", "private_key", "url_password", "basic_auth", "bearer",
+                               "decoded_token"})
+
+LOCAL_DEFAULT_IPS = frozenset({"10.0.0.1", "192.168.0.1", "192.168.1.1", "172.17.0.1", "10.0.2.2",
+                               "10.0.2.15", "172.17.0.2", "192.168.99.100", "192.168.49.2", "10.96.0.1",
+                               "10.96.0.10", "172.18.0.1", "192.168.65.1"})
+WELL_KNOWN_PUBLIC_IPS = frozenset({"8.8.8.8", "8.8.4.4", "1.1.1.1", "1.0.0.1", "9.9.9.9", "149.112.112.112",
+                                   "208.67.222.222", "208.67.220.220", "4.2.2.2", "4.2.2.1"})
+GENERIC_NETS = frozenset({"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "0.0.0.0/0", "127.0.0.0/8",
+                          "169.254.0.0/16", "100.64.0.0/10", "224.0.0.0/4", "::/0", "fc00::/7", "fe80::/10",
+                          "::1/128", "240.0.0.0/4", "255.255.255.255/32"})
+DOC_NETS = tuple(ipaddress.ip_network(n) for n in ("192.0.2.0/24", "198.51.100.0/24", "203.0.113.0/24",
+                                                   "2001:db8::/32"))
+PLACEHOLDER_PEOPLE = frozenset({"john doe", "jane doe", "john roe", "jane roe", "richard roe", "max mustermann",
+                                "erika mustermann", "maria musterfrau", "otto normalverbraucher", "john smith",
+                                "jane smith", "joe bloggs", "john q public", "max muster", "test user",
+                                "erika musterfrau", "hans muster", "jean dupont", "mario rossi"})
+
+RE_PRIVATE_CLOUD = re.compile(
+    r"\.rds\.amazonaws\.com$|\.cache\.amazonaws\.com$|^vpc-[\w-]+\.[\w.-]*es\.amazonaws\.com$"
+    r"|\.redshift(?:-serverless)?\.amazonaws\.com$|\.privatelink\.|\.internal$|\.svc\.cluster\.local$"
+    r"|\.cluster\.local$|\.c\.[\w-]+\.internal$|\.docdb\.amazonaws\.com$|\.mq\.[\w-]+\.amazonaws\.com$"
+    r"|\.kafka\.[\w-]+\.amazonaws\.com$|\.database\.windows\.net$|\.redis\.cache\.windows\.net$"
+    r"|\.privatelink\.|\.vpce\.amazonaws\.com$")
+RE_INTERNAL_SUFFIX = re.compile(r"\.(?:internal|local|lan|corp|intranet|intra|home\.arpa|priv|private"
+                                r"|localdomain|int)$")
+INTERNAL_LABELS = frozenset({"int", "intra", "intranet", "internal", "intern", "corp", "priv", "private"})
+ENV_LABELS = frozenset({"prod", "production", "prd", "stg", "staging", "stage", "preprod", "uat", "qa",
+                        "dev", "sandbox"})
+COMMON_GTLDS = frozenset("com net org io dev app cloud systems tech online site biz info services network "
+                         "solutions digital group company global zone ai co".split())
+
+RE_PROSE_SIG = re.compile(
+    r"(?i)\b(?:pass(?:word|wd|wort|code|phrase)?|pw|pwd|kennwort|login|log ?in|logon|sign ?in|unlock"
+    r"|(?:pin|access|door|entry|security|verification|backup|recovery|unlock|login|auth)[ _-]?codes?"
+    r"|pin|creds?|credentials?|secrets?|tokens?|keys?|api[ _-]?key|rotate|rotated|remove before|todo remove"
+    r"|zugang\w*|anmeld\w*|mot de passe|contraseña|пароль|auth\w*|bearer|basic|vault|sesame|access|sudo"
+    r"|ssh|account|user ?/ ?pass)\b")
+RE_EXAMPLE_CTX = re.compile(r"(?i)\b(?:not a real|not real|fake|dummy|example|sample|docs? example|vendor docs"
+                            r"|placeholder|for illustration|illustrative|beispiel)\b")
+RE_FICTIONAL_CTX = re.compile(r"(?i)\b(?:made[- ]up|fictional|fictitious|invented|test (?:customer|user|person)"
+                              r"|demo (?:customer|user)|not real|fake|example (?:customer|user|person)"
+                              r"|erfunden|fiktiv|testkunde|testperson)\b")
+RE_LICENSE = re.compile(r"(?i)copyright|\(c\)\s*\d{4}|©|spdx-license|licensed under|all rights reserved"
+                        r"|\bauthors?\b\s*[:=]|@author\b|maintainer")
+RE_ADDRESS_HINT = re.compile(r"(?i)\b(?:str\.|straße|strasse|weg|allee|platz|gasse|ring|street|road|avenue|lane)"
+                             r"\s*\d+|\b\d{5}\s+[A-ZÄÖÜ][a-zäöüß]+")
+RE_PERSON_CTX = re.compile(r"(?i)on[- ]?call|contact|kontakt|owner|customer|kunde|client|ship(?:ping)? to|versand"
+                           r"|send (?:it )?to|sent to|attn\b|c/o\b|z\. ?hd\.|adresse|address"
+                           r"|liefer|deliver|ansprechpartner|patient|employee|mitarbeiter|bewerber|applicant"
+                           r"|phone|mobile|handy|tel\b|telefon|e-?mail|mail to|escalat|responsible|verantwortlich"
+                           r"|assignee|reviewer|signed|account holder|kontoinhaber|recipient|empfänger")
+RE_HOME_CTX = re.compile(r"(?i)\bhome\b|privat|wohn|residen|ship(?:ping)? to|deliver|liefer|customer|kunde"
+                         r"|billing address|rechnungsadresse|patient")
+RE_OFFICE_CTX = re.compile(r"(?i)office|reception|\bhq\b|headquarter|firmensitz|büro|campus|empfang|head office"
+                           r"|registered address|impressum|company address")
+RE_IP_INTERNAL_SIG = re.compile(r"(?i)bastion|\bprod\b|production|\bour\b|gateway|\bvpn\b|office|jump|internal"
+                                r"|egress|on-?prem|datacenter|\bintern\b|private|allowlist|whitelist")
+RE_IP_EXTERNAL_SIG = re.compile(r"(?i)webhook|\bntp\b|relay|partner|mirror|\bdns\b|resolver|\btime\b|upstream"
+                                r"|github|\bcdn\b|external|vendor|provider|third[- ]party|public dns|google|"
+                                r"cloudflare")
+RE_VERSION_CTX = re.compile(r"(?i)(?:version|\bver\b|release|\bv|build|oid|firmware|kernel|python|node|"
+                            r"package|dependency|semver|section|sect|chapter|rfc\d*|§|#|appendix|figure|table|"
+                            r"step|clause|paragraph)[\s:=\"'`@vV.-]*$")
+RE_ID_CTX = re.compile(r"(?i)\b(?:id|ids|uuid|guid|request|trace|tracing|span|correlation|x-request-id|"
+                       r"x-correlation-id|tenant|project|instance|device|message|order|transaction|event|"
+                       r"session|build|run|job|object|resource|record|entity|user|account|customer)\b")
+RE_ENV_REF = re.compile(r"(?:os\.environ|os\.getenv|getenv|process\.env|ENV\[|System\.getenv|"
+                        r"Environment\.GetEnvironmentVariable|env\(|\$env:|secrets\.|vars\.)")
+RE_CONNECT = re.compile(r"(?i)conn|login|logon|auth|signin|sign_in|session|client|open|bind|cred|\bdb|database"
+                        r"|sql|postgres|psycopg|\bpg|redis|mongo|ftp|ssh|smtp|imap|ldap|basic|passw|secret"
+                        r"|token|account|user|dial|engine|pool|mail")
+RE_USERISH = re.compile(r"[a-z][a-z_-]{0,30}[a-z]\d{0,2}|[a-z]+[._-][a-z]+(?:[._-][a-z]+)*\d{0,2}|[a-z]{2,}")
+RE_TEXT_WORD = re.compile(r"[\"'(«„“]?[^\W\d_]+(?:[-'’][^\W\d_]+)*[.,:;!?…)»“”\"']{0,3}")
+UI_WORDS = frozenset("""
+button btn label title message msg text error errors placeholder hint dialog tooltip prompt description
+heading header caption notice warning info incorrect invalid wrong required remotely forgot reset show hide
+confirm confirmation enter change changed update updated mismatch missing empty strength weak strong
+""".split())
+RE_TYPE_NAME = re.compile(r"(?i)[?!]?(?:string|str|number|int|integer|bool|boolean|any|object|void|null|undefined"
+                          r"|bytes|byte\[\]|char\[\]|secretstr|securestring|text|varchar(?:\(\d+\))?)\??")
+RE_CAMEL = re.compile(r"[a-z]{2,}(?:[A-Z][a-z0-9]*)+|[A-Z][a-z]+(?:[A-Z][a-z0-9]+)+")
+RE_CODE_IDENT = re.compile(r"[a-z]{2,}(?:[A-Z][a-z0-9]*)+|[A-Z][a-z]+(?:[A-Z][a-z0-9]+)+|[a-z][a-z0-9]*(?:_[a-z0-9]+)+"
+                           r"|[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+")
+RE_PROSE_ASSIGN = re.compile(r"(?:\bis|\bwas|\bist|\bwar|\bstill|\bbleibt|\bwith|\bmit|:|->|=>|=)\s*[`'\"]?$",
+                             re.I)
+RE_PAIR_FIRST = re.compile(r"[`'\"]?\s+/\s+[`'\"]?[^\s/]")
+RE_PAIR_SECOND = re.compile(r"[^\s/][`'\"]?\s+/\s+[`'\"]?$")
+RE_IBAN = re.compile(r"[A-Z]{2}\d{2}[A-Z0-9]{10,30}")
+RE_OBFUSC_AT = re.compile(r"\s*(?:\[at\]|\(at\)|\{at\}|<at>|\sat\s|@)\s*", re.I)
+RE_OBFUSC_DOT = re.compile(r"\s*(?:\[dot\]|\(dot\)|\{dot\}|<dot>|\sdot\s)\s*", re.I)
+KEY_NAME_PARTS = frozenset({"pub", "public", "priv", "private", "cert", "raw", "der", "pem", "peer", "params"})
+PLACEHOLDER_IPS = frozenset({"1.2.3.4", "4.3.2.1", "5.6.7.8", "1.2.3.5", "8.7.6.5", "11.22.33.44",
+                             "123.123.123.123", "111.111.111.111", "12.34.56.78"})
+SSH_KEY_TYPES = frozenset({"ssh-rsa", "ssh-ed25519", "ssh-dss", "ssh-ed448", "ecdsa-sha2-nistp256",
+                           "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp521", "sk-ssh-ed25519@openssh.com",
+                           "rsa-sha2-256", "rsa-sha2-512"})
+RE_DIGEST_INSIDE = re.compile(r"(?:sha(?:1|224|256|384|512)|md5)[:-][0-9a-fA-F]{32,}|@sha256:", re.I)
+RE_SCHEME_VALUE = re.compile(r"(?i)(?:bearer|basic|token|digest|apikey|api-key)\s+(\S{8,})\Z")
+AUTH_SCHEMES = frozenset({"bearer", "basic", "token", "digest", "negotiate", "ntlm", "oauth", "oauth2",
+                          "apikey", "hmac", "aws4-hmac-sha256"})
+RE_SEQ_DIGITS = re.compile(r"0123456|1234567|2345678|3456789|9876543|8765432|7654321")
+
+
+# ----------------------------------------------------------------------------------------------------------
+# profile helpers
+# ----------------------------------------------------------------------------------------------------------
+
+class Prof:
+    """Pre-computed lookups over a RepoProfile."""
+
+    def __init__(self, p: RepoProfile):
+        low = lambda s: {x.lower().strip().lstrip("*.").rstrip(".") for x in s if isinstance(x, str) and x}
+        self.p = p
+        self.zones = low(p.internal_zones)
+        self.ihosts = low(p.internal_hosts)
+        self.pub = low(p.public_exceptions)
+        self.ext_hosts = low(p.external_hosts)
+        self.org_domains = low(p.org_domains)
+        self.org_stems = low(p.org_stems)
+        self.own_nets, self.own_ips = self._nets(p.own_cidrs | p.own_ips)
+        self.ext_nets, self.ext_ips = self._nets(p.external_ips)
+        self.people = {" ".join(x.lower().split()) for x in p.fictional_people if isinstance(x, str)}
+        self.people_locals = set()
+        self.people_first = set()
+        for name in self.people:
+            parts = re.findall(r"[a-zäöüß]+", name.replace("ä", "ae").replace("ö", "oe").replace("ü", "ue")
+                               .replace("ß", "ss")) or name.split()
+            raw = name.split()
+            for ps in (parts, raw):
+                if len(ps) >= 2:
+                    fst, lst = ps[0], ps[-1]
+                    self.people_first.add(fst)
+                    for sep in (".", "_", "-", ""):
+                        self.people_locals.add(f"{fst}{sep}{lst}")
+                    self.people_locals.add(f"{fst[0]}.{lst}")
+                    self.people_locals.add(f"{fst[0]}{lst}")
+                    self.people_locals.add(f"{lst}.{fst}")
+
+    @staticmethod
+    def _nets(items):
+        nets, ips = [], set()
+        for x in items:
+            try:
+                if "/" in x:
+                    nets.append(ipaddress.ip_network(x.strip(), strict=False))
+                else:
+                    ips.add(ipaddress.ip_address(x.strip()))
+            except (ValueError, AttributeError):
+                continue
+        return nets, ips
+
+    def in_zone(self, h: str) -> bool:
+        labels = h.split(".")
+        return any(".".join(labels[i:]) in self.zones for i in range(len(labels)))
+
+    def ext_host(self, h: str) -> bool:
+        if h in self.ext_hosts:
+            return True
+        labels = h.split(".")
+        return any(".".join(labels[i:]) in self.ext_hosts for i in range(1, len(labels) - 1))
+
+    def own(self, ip) -> bool:
+        if isinstance(ip, (ipaddress.IPv4Network, ipaddress.IPv6Network)):
+            return any(ip.version == n.version and ip.subnet_of(n) for n in self.own_nets) or (
+                ip.num_addresses == 1 and ip.network_address in self.own_ips)
+        return ip in self.own_ips or any(ip.version == n.version and ip in n for n in self.own_nets)
+
+    def external(self, ip) -> bool:
+        if isinstance(ip, (ipaddress.IPv4Network, ipaddress.IPv6Network)):
+            return any(ip.version == n.version and ip.subnet_of(n) for n in self.ext_nets)
+        return ip in self.ext_ips or any(ip.version == n.version and ip in n for n in self.ext_nets)
+
+    def is_org(self, reg: str) -> bool:
+        if reg in self.org_domains:
+            return True
+        try:
+            from .profile import org_stem
+            return org_stem(reg) in self.org_stems
+        except Exception:  # noqa: BLE001
+            return False
+
+
+# ----------------------------------------------------------------------------------------------------------
+# result helpers
+# ----------------------------------------------------------------------------------------------------------
+
+def _final(c: Candidate, verdict: str, rule: str, source: str = "rule") -> None:
+    c.evidence.append(((("safe:" if verdict == "SAFE" else "secret:") + rule), 0))
+    c.features["rule"] = rule
+    c.verdict = verdict
+    c.tier = "S" if verdict == "SECRET" else "N"
+    c.verdict_source = source
+
+
+def _route(c: Candidate) -> None:
+    pts = sum(p for _, p in c.evidence)
+    c.features["points"] = pts
+    if pts >= S_MIN:
+        c.tier, c.verdict, c.verdict_source = "S", "SECRET", "rule"
+    elif pts <= N_MAX:
+        c.tier, c.verdict, c.verdict_source = "N", "SAFE", "rule"
+    else:
+        c.tier, c.verdict, c.verdict_source = "H", "UNDECIDED", ""
+
+
+def _grey(c: Candidate, rule: str, pts: int = 3) -> None:
+    c.evidence.append((rule, pts))
+    c.features["rule"] = rule
+    _route(c)
+
+
+def _ctx(c: Candidate) -> str:
+    f = c.features
+    s = f"{f.get('left', '')} {f.get('right', '')} {c.identifier} {c.key_path}"
+    return re.sub(r"[_\-]", " ", s)
+
+
+def _quoted(f: dict) -> bool:
+    lt, rt = f.get("left", ""), f.get("right", "")
+    return bool(lt) and bool(rt) and lt[-1] in "`'\"" and rt[0] == lt[-1]
+
+
+# ----------------------------------------------------------------------------------------------------------
+# hard SAFE rules (spec 8.3)
+# ----------------------------------------------------------------------------------------------------------
+
+def _is_placeholder(v: str, f: dict) -> bool:
+    s = v.strip()
+    low = s.lower()
+    if not s:
+        return True
+    if low in F.wordlist("placeholder_words") or low in AUTH_SCHEMES:
+        return True
+    if F.RE_PLACEHOLDER_FULL.match(s):
+        return True
+    if low.startswith(("your", "my-", "my_", "insert", "enter-", "enter_", "replace", "put-", "put_",
+                       "add-your", "add_your", "<", "xxx", "todo", "fixme", "changeme", "change_me")):
+        if not f.get("random") or low.startswith(("your", "<", "xxx")):
+            return True
+    m = F.RE_PLACEHOLDER.search(s)
+    if m:
+        rest = (s[:m.start()] + s[m.end():]).strip(" :@/=-_.")
+        if len(rest) < 8 or not F.is_random(rest):
+            return True
+    if re.fullmatch(r"[*•xX#?.\-_]+", s):
+        return True
+    if RE_TYPE_NAME.fullmatch(s):
+        return True                       # password: ?string, token: str, secret: String
+    return False
+
+
+def _is_example(v: str, f: dict) -> bool:
+    low = v.lower()
+    if low in F.example_values():
+        return True
+    if any(w in low for w in ("example", "dummy", "sample", "placeholder", "redacted", "fake", "xxxxxxxx",
+                              "changeme", "replace_me", "replaceme", "notarealkey", "not_a_real", "insecure")):
+        return True
+    if F.RE_JWT.match(v):
+        payload = _b64json(v.split(".")[1])
+        if isinstance(payload, dict) and str(payload.get("sub")) == "1234567890" and \
+                str(payload.get("name", "")).lower() in ("john doe", "jane doe"):
+            return True
+    dec = f.get("decoded") or ""
+    if "1234567890" in dec and ("John Doe" in dec or "Jane Doe" in dec):
+        return True                       # a piece of the well-known documentation JWT
+    m = F.RE_USERPASS.match(dec.strip()) if dec else None
+    if m and m.group(2).lower() in F.wordlist("placeholder_words") and (
+            m.group(1).lower() in F.wordlist("placeholder_words") or m.group(1).lower() in ("user", "username")):
+        return True                       # Basic auth of foo:bar, user:password and the like
+    return False
+
+
+def _b64json(seg: str):
+    try:
+        raw = base64.urlsafe_b64decode(seg + "=" * (-len(seg) % 4))
+        return json.loads(raw.decode("utf-8"))
+    except (binascii.Error, ValueError, UnicodeDecodeError):
+        return None
+
+
+def _pem_header(c: Candidate, fi: FileInfo | None, window: int = 200_000) -> str:
+    if fi is None:
+        return ""
+    i = fi.text.rfind("-----BEGIN", max(0, c.start - window), c.start + 1)
+    if i < 0:
+        return ""
+    if fi.text.find("-----END", i, c.start) >= 0:
+        return ""                          # the block closed before this candidate
+    j = fi.text.find("-----", i + 10, i + 200)
+    return fi.text[i:j].upper() if j > 0 else fi.text[i:i + 60].upper()
+
+
+def _pem_body_line(c: Candidate, f: dict, fi: FileInfo | None) -> str:
+    """Header of the open PEM block when this candidate is a whole base64 body line, else ''."""
+    if fi is None or len(c.value) < 16 or f.get("alpha") not in ("base64", "base64url", "alnum", "hex"):
+        return ""
+    stripped = (c.line_text or "").strip().strip("\"',;+\\n").strip()
+    if len(c.value) < 0.8 * max(1, len(stripped)):
+        return ""
+    return _pem_header(c, fi, 20_000)
+
+
+def _hash_shaped(v: str, f: dict) -> str:
+    """'' | 'prefixed' | 'hex' | 'short' | 'b64'"""
+    if F.RE_HASH_PREFIX.match(v) or v.startswith(("SHA256:", "SHA1:", "MD5:", "sha256:", "sha512:")):
+        return "prefixed"
+    alpha = f.get("alpha")
+    n = len(v)
+    if alpha == "hex" and n in (32, 40, 56, 64, 96, 128):
+        return "hex"
+    if alpha in ("hex", "digits") and 7 <= n <= 12:
+        return "short"
+    if alpha in ("base64", "base64url") and n in (24, 28, 43, 44, 64, 86, 88) and v.endswith("="):
+        return "b64"
+    return ""
+
+
+def _hash_context(c: Candidate, f: dict) -> bool:
+    if f.get("sem") == "hash":
+        return True
+    left = f.get("left", "").lower()[-60:]
+    right = f.get("right", "").lower()[:30]
+    words = set(re.findall(r"[a-z0-9]+", left + " " + right))
+    words |= set(f.get("ident_words") or ())
+    return bool(words & F.HASH_WORDS) or "@sha256" in left
+
+
+def _hard_safe(c: Candidate, f: dict, fi: FileInfo | None) -> str:
+    v = c.value
+    n = len(v)
+    sem = f.get("sem")
+    shape = f.get("shape")
+    if n > F.MAX_ANALYSE and c.kind != "private_key" and "G12" not in c.generators:
+        return "too_long"
+    if _is_placeholder(v, f):
+        return "placeholder"
+    if _is_example(v, f):
+        return "example"
+    structural = bool(F.RE_TOKEN.match(v)) or c.kind in ("private_key", "url_cred") or bool(c.encoding)
+    partial = "G1" not in c.generators or c.syntax_role in ("comment", "prose", "identifier")
+    left0 = f.get("left", "")
+    assign_ctx = c.syntax_role in ("comment", "prose") and bool(RE_PROSE_SIG.search(left0[-80:])) and bool(
+        RE_PROSE_ASSIGN.search(left0[-8:])) and not F.code_syntax(v, strong=True)
+    if not structural and not assign_ctx and ((partial and F.code_like(v)) or (
+            F.code_syntax(v, strong=sem == "cred_strong") and not f.get("random"))):
+        return "code_text"
+    if c.syntax_role == "identifier" and not f.get("random") and not F.RE_TOKEN.match(v):
+        return "identifier"
+    if RE_DIGEST_INSIDE.search(v[:200]):
+        return "hash_context"
+    if F.RE_PW_HASH.match(v):
+        return "password_hash"
+    if F.RE_ENCRYPTED.search(v[:64]):
+        return "encrypted"
+    if c.kind == "private_key" or "G12" in c.generators:
+        hdr = _pem_header(c, fi)
+    else:
+        hdr = _pem_body_line(c, f, fi)
+    f["pem_header"] = hdr
+    if hdr and "PRIVATE" not in hdr and ("CERTIFICATE" in hdr or "PUBLIC" in hdr or "PARAMETERS" in hdr):
+        return "public_key"
+    left = f.get("left", "")
+    if F.RE_SSH_BLOB.match(v) or F.RE_SSH_PUBKEY.search(left[-40:]) or v.startswith(
+            ("ssh-rsa ", "ssh-ed25519 ", "ecdsa-sha2-", "ssh-dss ")) or v in SSH_KEY_TYPES:
+        return "public_key"
+    if v.startswith("-----BEGIN") and "PRIVATE" not in v[:60]:
+        return "public_key"
+    if F.RE_PUBLIC_TOKEN.match(v) or left.endswith("pk."):
+        return "public_token"
+    if sem == "public" and not F.RE_TOKEN.match(v):
+        return "public_token"
+    dcls = f.get("decoded_class")
+    if dcls in F.HARMLESS_DECODED and not (sem == "cred_strong" and dcls in ("identifier", "sentence")):
+        return "harmless_decoded"
+    if (f.get("low_complexity") and n >= 4) or (f.get("decoded") and F.low_complexity(f["decoded"])):
+        return "low_complexity"
+    pm = re.match(r"[A-Za-z]{2,12}:(.{6,})\Z", v)
+    if pm and F.low_complexity(pm.group(1)):
+        return "low_complexity"             # hexsalt:000102..., hex:0b0b0b...
+    if f.get("alpha") == "hex" and n == 24 and sem not in ("cred_strong", "cred_weak", "cred_hint"):
+        return "structure"                # 12-byte object ids
+    if shape in ("version", "date"):
+        return "structure"
+    if shape == "number" and sem not in ("cred_strong",):
+        return "structure"
+    if F.RE_GA_COOKIE.match(v):
+        return "structure"
+    if shape in ("uuid", "ulid") and sem not in ("cred_strong", "cred_weak") and not RE_PROSE_SIG.search(
+            left[-40:]):
+        if sem in ("id", "metadata", "hash", "none") or RE_ID_CTX.search(left[-60:] + " " + c.identifier):
+            return "structure"
+    if shape in ("envname", "path", "funccall", "mime", "header", "image_ref"):
+        return "reference"
+    if RE_ENV_REF.search(v[:200]):
+        return "reference"
+    hs = _hash_shaped(v, f)
+    if hs == "prefixed":
+        return "hash_context"
+    if (hs or (f.get("alpha") == "hex" and n >= 16)) and _hash_context(c, f) and sem not in ("cred_strong",):
+        return "hash_context"
+    if sem == "metadata" and (f.get("base_cred") or not f.get("random")):
+        return "metadata_ident"
+    if sem == "username" and not f.get("random") and not F.RE_TOKEN.match(v):
+        return "username"
+    words = len(v.split())
+    if words >= 5 and not f.get("random") and not c.encoding:
+        return "code_text"
+    if f.get("spaces") and F.RE_FORMAT.search(v[:400]) and not c.encoding:
+        return "code_text"
+    if c.kind in ("generic", "person") and RE_LICENSE.search(c.line_text[:400] if c.line_text else ""):
+        if not F.RE_TOKEN.match(v) and not f.get("random"):
+            return "license_author"
+    return ""
+
+
+# ----------------------------------------------------------------------------------------------------------
+# hard SECRET rules (spec 8.4)
+# ----------------------------------------------------------------------------------------------------------
+
+def _token_plausible(v: str, f: dict) -> bool:
+    return len(v) >= 16 and not f.get("low_complexity") and f.get("ent_rel", 0) >= 0.55
+
+
+def _jwt_valid(v: str) -> bool:
+    hdr = _b64json(v.split(".")[0])
+    return isinstance(hdr, dict) and ("alg" in hdr or "typ" in hdr)
+
+
+def _hard_secret(c: Candidate, f: dict, fi: FileInfo | None) -> str:
+    v = c.value
+    if c.kind == "private_key" or "G12" in c.generators:
+        hdr = _pem_header(c, fi)
+        if not hdr or "PRIVATE" in hdr or "ENCRYPTED" in hdr or "PGP" in hdr:
+            return "private_key"
+    elif f.get("pem_header") and "PRIVATE" in f["pem_header"]:
+        return "private_key"
+    if F.RE_TOKEN.match(v):
+        if not F.RE_JWT.match(v) or _jwt_valid(v):
+            return "token_format"
+    if ("G2" in c.generators or c.kind == "token") and _token_plausible(v, f) and (
+            f.get("random") or F.RE_TOKEN_PREFIX.match(v)) and not F.code_like(v):
+        if not F.RE_JWT.match(v) or _jwt_valid(v):
+            return "token_format"
+    if c.kind == "url_cred" and "://" not in v:
+        return "url_password"
+    left = f.get("left", "").lower()
+    dc = f.get("decoded_class")
+    if re.search(r"\bbasic\s*[`'\"]?$", left[-20:]):
+        if dc == "userpass" or (f.get("alpha") in ("base64", "base64url", "alnum") and len(v) >= 8
+                                and dc not in F.HARMLESS_DECODED and (f.get("random") or v.endswith("="))):
+            return "basic_auth"
+    if re.search(r"\bbearer\s*[`'\"]?$", left[-20:]) and len(v) >= 12 and (
+            f.get("random") or f.get("ent_rel", 0) >= 0.6):
+        return "bearer"
+    dec = f.get("decoded") or ""
+    if dec and (F.RE_TOKEN.match(dec.strip()) or (F.RE_TOKEN_PREFIX.match(dec.strip()) and len(dec) >= 16)):
+        return "decoded_token"
+    sem = f.get("sem")
+    if sem in ("cred_strong", "cred_weak") and f.get("random") and f.get("dict_share", 0) < 0.25 \
+            and (c.syntax_role not in ("comment", "prose") or c.identifier):
+        return "cred_random"
+    return ""
+
+
+# ----------------------------------------------------------------------------------------------------------
+# positional arguments and prose pairs
+# ----------------------------------------------------------------------------------------------------------
+
+def _split_args(s: str, start: int) -> list[tuple[int, int]]:
+    """Top-level argument spans of a call whose '(' is at start-1. Stops at the matching ')'."""
+    args, depth, i, a0, q = [], 0, start, start, ""
+    n = len(s)
+    while i < n:
+        ch = s[i]
+        if q:
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == q:
+                q = ""
+        elif ch in "\"'`":
+            q = ch
+        elif ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            if depth == 0:
+                args.append((a0, i))
+                return args
+            depth -= 1
+        elif ch == "," and depth == 0:
+            args.append((a0, i))
+            a0 = i + 1
+        i += 1
+    args.append((a0, n))
+    return args
+
+
+def _userish(s: str) -> bool:
+    return bool(RE_USERISH.fullmatch(s)) and len(s) <= 32
+
+
+def _pwish(s: str) -> bool:
+    """Could be a password in a password position: not code, not a camelCase identifier."""
+    if len(s) < 4 or any(ch.isspace() for ch in s) or F.code_like(s):
+        return False
+    return not RE_CAMEL.fullmatch(s)
+
+
+def _pwish_strict(s: str) -> bool:
+    return F.pw_shape(s) or F.is_random(s)
+
+
+def _hostish(s: str) -> bool:
+    return s == "localhost" or F.shape_of(s) in ("host", "ip", "url")
+
+
+def positional_role(c: Candidate) -> str:
+    """'password' | 'user' | 'after' | '' for a string literal passed positionally to a connect-like call."""
+    lt = c.line_text or ""
+    if len(lt) > 4000 or "(" not in lt:
+        return ""
+    col = (c.col or 1) - 1
+    if lt[col:col + len(c.value)] != c.value:
+        col = lt.find(c.value)
+        if col < 0:
+            return ""
+    qpos = col - 1 if col > 0 and lt[col - 1] in "\"'`" else col
+    stack, q, i = [], "", 0
+    while i < qpos:
+        ch = lt[i]
+        if q:
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == q:
+                q = ""
+        elif ch in "\"'`":
+            q = ch
+        elif ch == "(":
+            stack.append(i)
+        elif ch == ")" and stack:
+            stack.pop()
+        i += 1
+    if q or not stack:
+        return ""
+    p = stack[-1]
+    m = re.search(r"([A-Za-z_$][\w$.:]*)\s*$", lt[:p])
+    if not m:
+        return ""
+    connect_like = bool(RE_CONNECT.search(m.group(1)))
+    strs, mine, port_after = [], -1, set()
+    for a0, a1 in _split_args(lt, p + 1):
+        text = lt[a0:a1].strip()
+        if re.match(r"[A-Za-z_]\w*\s*[=:](?!=)", text):
+            if a0 <= qpos < a1:
+                return ""              # keyword argument: the identifier rules decide
+            continue
+        if len(text) >= 2 and text[0] in "\"'`" and text[-1] == text[0]:
+            if a0 <= qpos < a1:
+                mine = len(strs)
+            strs.append(text[1:-1])
+        elif text.isdigit() and strs:
+            port_after.add(len(strs) - 1)          # numeric argument right after a string: host, port
+    if mine < 0 or len(strs) < 2:
+        return ""
+    # (host, [port], user, password, ...) or (user, password, ...)
+    first_host = _hostish(strs[0]) or (0 in port_after and not _pwish_strict(strs[0]))
+    if not connect_like and not (first_host and "G9" in c.generators):
+        return ""
+    user_idx = 1 if first_host else 0
+    pw_idx = user_idx + 1
+    if pw_idx >= len(strs) or _hostish(strs[pw_idx]) or not _pwish(strs[pw_idx]) or not _userish(strs[user_idx]):
+        pw_idx = -1
+    if mine == pw_idx:
+        return "password"
+    if pw_idx >= 0 and mine > pw_idx:
+        return "after"
+    if mine == user_idx and _userish(strs[mine]) and mine < len(strs) - 1:
+        return "user"
+    return ""
+
+
+def _pair_role(c: Candidate, f: dict) -> str:
+    left, right = f.get("left", ""), f.get("right", "")
+    if RE_PAIR_SECOND.search(left[-12:]):
+        return "second"
+    if RE_PAIR_FIRST.match(right[:12]) and not right[:3].strip().startswith("//"):
+        return "first"
+    return ""
+
+
+# ----------------------------------------------------------------------------------------------------------
+# evidence points (spec 8.5)
+# ----------------------------------------------------------------------------------------------------------
+
+def _evidence(c: Candidate, f: dict) -> None:
+    v = c.value
+    n = len(v)
+    sem = f.get("sem")
+    ev = c.evidence
+    rnd = f.get("random")
+    prose = c.syntax_role in ("comment", "prose")
+    cred_ident = sem in ("cred_strong", "cred_weak")
+    secretish = rnd or f.get("gibberish")
+    if c.generators == {"G5"} and n < 16:
+        ev.append(("g5_short", -1))
+    # a word cut out of a longer literal only inherits the literal's name when it looks like a secret itself
+    piece = not (c.generators & {"G1", "G3", "G4", "G9"}) and not prose
+    if sem == "cred_strong" and (not piece or rnd or f.get("pw_shape")):
+        ev.append(("cred_ident", 3))
+    elif sem == "cred_weak" and (rnd or f.get("gibberish")):
+        ev.append(("weak_cred_ident", 2))
+    elif sem == "cred_hint" and secretish:
+        ev.append(("hint_ident", 2))
+    elif "G3" in c.generators and sem in ("none", "neutral", "id") and not prose and (secretish or f.get("pw_shape")):
+        ev.append(("g3_assignment", 2))
+    elif c.kind == "token" and "G2" in c.generators:
+        ev.append(("token_like", 3))
+    pair = _pair_role(c, f) if prose else ""
+    prose_sig = False
+    core = v.strip("*_`~.,;:!?\"'()[]")
+    left = f.get("left", "")
+    prose_assign = prose and bool(RE_PROSE_ASSIGN.search(left[-8:])) and bool(RE_PROSE_SIG.search(left[-80:])) \
+        and f.get("dict_share", 1) == 0.0 and n >= 6
+    wordish = prose and pair != "second" and not prose_assign and not rnd and bool(core) and (
+        bool(re.fullmatch(r"[A-Za-z_]+[:=][\d.]+", core)) or
+        core.isalpha() or bool(re.fullmatch(r"[A-Za-z_$][\w$]*(?:(?:\.|::|->|/|-|_|:)[A-Za-z_$][\w$]*)*", core)
+                               and sum(ch.isdigit() for ch in core) <= 1))
+    if prose:
+        lw = f.get("left", "")[-80:] + " " + f.get("right", "")[:40]
+        multiword = bool(f.get("spaces")) and not rnd
+        short_ok = n >= 8 or (n >= 4 and _quoted(f) and any(ch.isalpha() for ch in v)
+                              and any(not ch.isalpha() for ch in v))
+        if RE_PROSE_SIG.search(lw) and not wordish and not multiword and short_ok:
+            prose_sig = True
+            ev.append(("prose_signal", 3))
+        if wordish and not _quoted(f):
+            ev.append(("prose_word", -3))
+        elif multiword:
+            ev.append(("prose_phrase", -2))
+    pos = ""
+    if c.syntax_role in ("string_literal", "cli_arg", "config_value") and (not cred_ident or "G9" in
+                                                                            c.generators):
+        pos = positional_role(c)
+        f["positional"] = pos
+        if pos == "password":
+            ev.append(("positional_password", 3))
+        elif pos == "user":
+            ev.append(("positional_user", -3))
+        elif pos == "after":
+            ev.append(("positional_after", -2))
+    if prose_assign and prose_sig:
+        ev.append(("prose_assignment", 2))
+    if pair == "second" and prose_sig:
+        ev.append(("pair_second", 2))
+    elif pair == "first" and _userish(v):
+        ev.append(("pair_first_user", -4))
+    dec_cls = f.get("decoded_class")
+    dec = f.get("decoded") or ""
+    if dec_cls in ("userpass", "token"):
+        ev.append(("decoded_secret", 4))
+    if rnd and prose and not prose_sig and n < 24:
+        rnd = False                       # a random-looking word in prose without any credential signal
+    if rnd:
+        ev.append(("random", 2))
+    elif dec and c.encoding and (F.is_random(dec) or F.pw_shape(dec)):
+        ev.append(("decoded_random", 2))
+    elif (f.get("pw_shape") or f.get("gibberish")) and (sem == "cred_strong" or prose_sig or pos == "password"
+                                                         or pair == "second"):
+        ev.append(("pw_form", 2))
+    elif sem not in ("cred_strong",) and c.syntax_role in ("string_literal", "config_value") and n >= 8 \
+            and f.get("classes", 0) >= 4 and not F.code_like(v) and not f.get("spaces") and f.get("shape") == "other" \
+            and any(ch in "!@#$%^&*?+=~§€" for ch in v) and "/" not in v:
+        ev.append(("pw_form_strong", 2))       # upper, lower, digit and symbol in one literal
+    if sem == "cred_strong" and not piece and not prose and not rnd and c.syntax_role in ("string_literal", "config_value") \
+            and re.fullmatch(r"[A-Za-z]{6,24}[0-9]{0,4}", v) and F.letter_noise(v):
+        ev.append(("cred_letter_noise", 3))    # password = "kqzvbw": letters no word has, under an explicit credential name
+    if sem == "cred_strong" and f.get("shape") == "uuid":
+        ev.append(("uuid_token", 2))
+    words = v.split()
+    if not rnd and (len(words) >= 2 and all(RE_TEXT_WORD.fullmatch(w) for w in words)) or (
+            len(words) == 1 and not rnd and re.fullmatch(r"[^\W\d_]{3,}[:…]", v)):
+        ev.append(("message_text", -3))           # UI text in any language, labels ending in ':'
+    if not rnd and set(f.get("ident_words") or ()) & UI_WORDS:
+        ev.append(("ui_text_key", -3))
+    low = v.lower()
+    if not rnd and any(w in low for w in ("password", "passwort", "secret", "token", "apikey")):
+        ev.append(("contains_cred_word", -2))
+        if RE_CODE_IDENT.fullmatch(v) or RE_CAMEL.fullmatch(v):
+            ev.append(("named_like_secret", -2))    # jicofo_secret_test, dockerhubPassword: names
+    if c.encoding and dec and dec_cls not in F.HARMLESS_DECODED:
+        ev.append(("encoded_disguise", 1))
+    if rnd and sem == "none" and f.get("alpha") == "hex" and not prose and not c.encoding and not pos:
+        ev.append(("anonymous_hex", -2))     # hex constants without any name: digests, primes, fixtures
+    elif sem in ("neutral", "none", "id", "cred_hint") and rnd and not f.get("file_hash_ctx"):
+        ev.append(("neutral_random", 1))
+    elif sem in ("neutral", "none", "cred_hint") and f.get("gibberish") and n >= 8 and not rnd and \
+            c.syntax_role in ("string_literal", "config_value") and F.vowel_ratio(v) < 0.2 and "G1" in c.generators:
+        ev.append(("gibberish_value", 2))
+    elif sem in ("neutral", "none", "cred_hint") and f.get("noisy") and n >= 8 and not rnd and \
+            c.syntax_role in ("string_literal", "config_value") and "G1" in c.generators:
+        ev.append(("letter_noise", 2))        # obfuscated random letters: vowels present, pairs impossible
+    if f.get("value_under_cred") and not cred_ident and n >= 6 and secretish:
+        ev.append(("value_under_cred", 2))
+    if sem == "metadata":
+        ev.append(("metadata_ident", -4))
+    if _hash_shaped(v, f) and _hash_context(c, f):
+        ev.append(("hash_context", -4))
+    if f.get("spaces") and f.get("dict_share", 0) >= 0.6 and not any(ch.isdigit() for ch in v):
+        ev.append(("sentence_form", -3))
+    elif (f.get("spaces") and f.get("dict_share", 0) >= 0.4) or (f.get("dict_share", 0) >= 0.75 and not rnd
+                                                                   and f.get("dict_words", 0) >= 1):
+        ev.append(("dictionary_phrase", -2))
+    named = sem != "cred_strong" and not rnd and not f.get("gibberish") and f.get("shape") not in ("uuid",)
+    if named and (re.fullmatch(r"[a-z][a-z0-9]*(?:_[a-z][a-z0-9]*)+", v) and sum(ch.isdigit() for ch in v) <= 2
+                  and f.get("dict_share", 0) >= 0.5
+                  or (F.RE_DOTTED_IDENT.fullmatch(v) and "." in v and all(
+                      len(s) <= 12 or F.wordlike_share(s) >= 0.5 for s in v.split(".")))):
+        ev.append(("identifier_value", -3))
+    elif named:
+        segs = [s for s in re.split(r"[-_.:]", v) if s]
+        if (len(segs) >= 3 and sum(1 for s in segs if len(s) <= 4) > len(segs) / 2) or (
+                len(segs) >= 2 and any(s.lower() in KEY_NAME_PARTS for s in segs)):
+            ev.append(("name_value", -3))          # ALICE_wap-wsg-idm, ffdhe2048-1-pub: names, not phrases
+    if dec_cls == "plain" and not cred_ident:
+        ev.append(("decoded_plain", -4))
+    il = (f.get("ident_orig") or "").lower()
+    vl = v.lower()
+    if il and (vl == il or vl.replace("-", "_") == il.replace("-", "_")):
+        ev.append(("value_is_identifier", -5))
+    elif F.RE_ENVNAME.match(v):
+        ev.append(("value_is_envname", -5))
+    if f.get("value_places", 0) > 20:
+        ev.append(("frequent_value", -2))
+    if sem == "crypto_public":
+        ev.append(("crypto_public_field", -3))
+    win = f.get("left", "")[-100:] + " " + f.get("right", "")[:60]
+    if RE_EXAMPLE_CTX.search(win):
+        ev.append(("example_context", -3))
+    if f.get("role") == "lockfile" and not cred_ident:
+        ev.append(("bulk_file", -2))
+    if not rnd and not cred_ident and not prose_sig and pos != "password" and n < 8 and not dec_cls:
+        ev.append(("short_plain", -1))
+
+
+# ----------------------------------------------------------------------------------------------------------
+# domain decisions (spec 8.6)
+# ----------------------------------------------------------------------------------------------------------
+
+def _decide_ip(c: Candidate, f: dict, P: Prof, value: str | None = None) -> None:
+    v = (value or c.value).strip().strip("[]")
+    ip, _port = F.parse_ip(v)
+    if ip is None:
+        m = re.match(r"(\d{1,3}(?:\.\d{1,3}){3}(?:/\d{1,2})?)", v)
+        ip = F.parse_ip(m.group(1))[0] if m else None
+    if ip is None:
+        return _final(c, "SAFE", "not_an_ip")
+    left = f.get("left", "")
+    if RE_VERSION_CTX.search(left[-30:]) or v.startswith(("1.3.6.1", "2.5.4", "1.2.840")) or f.get(
+            "sem") == "metadata" or re.search(r"(?i)\boid|_oid|oid_|object.?identifier", left[-80:] + " "
+                                              + c.identifier):
+        return _final(c, "SAFE", "version_like")
+    ctx = _ctx(c)
+    if isinstance(ip, (ipaddress.IPv4Network, ipaddress.IPv6Network)):
+        if P.own(ip):
+            return _final(c, "SECRET", "profile_own_net")
+        if str(ip) in GENERIC_NETS or (ip.version == 4 and ip.prefixlen <= 8) or ip.prefixlen == 0:
+            return _final(c, "SAFE", "generic_net")
+        if any(ip.version == d.version and ip.subnet_of(d) for d in DOC_NETS) or ip.is_loopback \
+                or ip.is_link_local or ip.is_multicast:
+            return _final(c, "SAFE", "reserved_net")
+        if P.external(ip):
+            return _final(c, "SAFE", "profile_external")
+        if ip.is_private:
+            if ip.prefixlen <= 16 and re.search(r"(?i)docker|local|default|example|kube|pod|service|cni", ctx):
+                return _final(c, "SAFE", "local_default_net")
+            return _final(c, "SECRET", "private_subnet")
+        addr = ip.network_address
+    else:
+        addr = ip
+        if P.own(ip):
+            return _final(c, "SECRET", "profile_own_ip")
+        if P.external(ip):
+            return _final(c, "SAFE", "profile_external")
+    s = str(addr)
+    if addr.is_unspecified or addr.is_loopback or addr.is_multicast or addr.is_link_local or addr.is_reserved \
+            or s in ("255.255.255.255", "169.254.169.254"):
+        return _final(c, "SAFE", "reserved_ip")
+    if any(addr.version == d.version and addr in d for d in DOC_NETS):
+        return _final(c, "SAFE", "documentation_range")
+    if s in LOCAL_DEFAULT_IPS and not re.search(r"(?i)bastion|\bprod\b|production|\bour\b|vpn|office", ctx):
+        return _final(c, "SAFE", "local_default")
+    octets = s.split(".")
+    if s in WELL_KNOWN_PUBLIC_IPS or s in PLACEHOLDER_IPS or (len(octets) == 4 and len(set(octets)) == 1):
+        return _final(c, "SAFE", "well_known_public")
+    if addr.is_private or (addr.version == 4 and addr in ipaddress.ip_network("100.64.0.0/10")):
+        return _final(c, "SECRET", "private_ip")
+    internal = bool(RE_IP_INTERNAL_SIG.search(ctx))
+    external = bool(RE_IP_EXTERNAL_SIG.search(ctx))
+    if internal and not external:
+        return _final(c, "SECRET", "public_ip_internal_signal")
+    if external and not internal:
+        return _final(c, "SAFE", "public_ip_external_signal")
+    return _grey(c, "public_ip_unknown", 3)
+
+
+def host_verdict(h: str, c: Candidate | None, f: dict, P: Prof) -> tuple[str, str]:
+    """-> (SAFE|SECRET|H|N, rule) for a bare hostname."""
+    h = h.lower().rstrip(".")
+    if h.startswith("*."):
+        h = h[2:]
+    if not F.RE_HOSTNAME.match(h):
+        return "SAFE", "not_a_host"
+    labels = h.split(".")
+    reg = F.registrable(h)
+    if h == "localhost" or labels[-1] in ("example", "test", "invalid", "localhost") or reg in (
+            "example.com", "example.org", "example.net", "example.de", "example.edu"):
+        return "SAFE", "reserved_host"
+    if F.looks_like_filename(h):
+        return "SAFE", "not_a_host"
+    internal_suffix = bool(RE_INTERNAL_SUFFIX.search(h))
+    if not F.valid_tld(h) and not internal_suffix:
+        return "SAFE", "not_a_host"
+    if len(labels) >= 3 and labels[0] in ("com", "org", "net", "io", "de", "edu", "gov", "uk", "fr"):
+        return "SAFE", "package_name"
+    if h in P.pub:
+        return "SAFE", "profile_public_exception"
+    if P.ext_host(h):
+        return "SAFE", "profile_external"
+    if h in P.zones and h not in P.ihosts:
+        return "SAFE", "internal_zone_name"      # the zone's name in docs, not one of its hosts
+    if h in ("cluster.local", "svc.cluster.local", "home.arpa", "localdomain", "local", "internal", "lan",
+             "corp", "intranet"):
+        return "SAFE", "generic_internal_suffix"
+    if h in P.ihosts or P.in_zone(h):
+        return "SECRET", "profile_internal"
+    if RE_PRIVATE_CLOUD.search(h):
+        return "SECRET", "private_cloud_endpoint"
+    sub = labels[:-len(reg.split("."))]
+    toks = set()
+    for lab in sub:
+        for t in re.split(r"[-_]", lab):
+            t = re.sub(r"\d+$", "", t)
+            if t:
+                toks.add(t)
+    if internal_suffix or toks & INTERNAL_LABELS or any(lab.endswith(("-internal", "-intern", "-int"))
+                                                        for lab in labels):
+        return "SECRET", "internal_name"
+    public_domains = F.wordlist("public_domains")
+    if reg in public_domains or h in public_domains:
+        return "SAFE", "public_domain"
+    infra = toks & (F.wordlist("infra_labels") | ENV_LABELS) - F.wordlist("public_labels")
+    if P.is_org(reg):
+        if infra:
+            return "SECRET", "org_infra_host"
+        if not sub or (sub and sub[0] in F.wordlist("public_labels")) or (
+                len(sub) == 1 and sub[0] in ("api", "app", "auth", "login", "id", "sso", "mail")):
+            return "SAFE", "org_public_host"
+        return "H", "org_unknown_host"
+    tld = labels[-1]
+    in_docs = bool(f.get("fmt") in ("markdown",) or f.get("role") == "docs")
+    if infra and not in_docs and not (toks & F.wordlist("public_labels")) and (
+            len(tld) == 2 or tld in COMMON_GTLDS):
+        return "H", "unknown_infra_host"
+    return "N", "unknown_domain"
+
+
+def _host_from(v: str) -> tuple[str, int]:
+    """Hostname inside a value (strip scheme, userinfo, port, path) -> (host, offset in v)."""
+    m = F.RE_HOST_IN.search(v)
+    if not m:
+        return "", -1
+    return m.group(0), m.start()
+
+
+RE_URL_USERINFO_PW = re.compile(r"://[^\s/@:\"'`]+:([^\s/@\"'`]+)@$")
+RE_URL_QUERY_CRED = re.compile(
+    r"(?i)[?&;][\w.\-]*(?:token|secret|passw(?:or)?d|pwd|signature|sig|api[_\-]?key|access[_\-]?key|auth)=([^&#\s\"'`]{8,})")
+RE_URL_CRED_PLACEHOLDER = re.compile(
+    r"(?i)^(?:x+|\*+|\.+|[<\[{$%].*|your.*|my.*|example.*|changeme|passw(?:or)?d|passwd|secret|token|pass|pw|key|"
+    r"api_?key|null|none|test|foo|bar|redacted)$")
+
+
+def _url_credential(c: Candidate, f: dict, h: str, off: int) -> bool:
+    """True when the URL around host h carries a real-looking credential: user:password@ in front of the host or a
+    token-like query parameter behind it. Such a host is somebody's private endpoint, not a public site."""
+    v = c.value
+    before = f.get("left", "") + v[:off]
+    after = v[off + len(h):] + f.get("right", "")
+    line = c.line_text or ""
+    i = line.find(v)
+    if i >= 0:
+        before = line[max(0, i - 200):i] + v[:off]
+        after = line[i + off + len(h):i + off + len(h) + 600]
+    m = RE_URL_USERINFO_PW.search(before)
+    if m and not RE_URL_CRED_PLACEHOLDER.match(m.group(1)):
+        return True
+    url_rest = re.split(r"[\s\"'`<>]", after, maxsplit=1)[0]
+    m = RE_URL_QUERY_CRED.search(url_rest)
+    return bool(m and not RE_URL_CRED_PLACEHOLDER.match(m.group(1)))
+
+
+def _decide_host(c: Candidate, f: dict, P: Prof) -> None:
+    v = c.value
+    left = f.get("left", "")
+    if left.endswith("@") and c.kind == "host" and not re.search(r"://[^\s/\"'`]*@$", left):
+        return _final(c, "SAFE", "email_domain")    # user@host; scheme://user:pw@host is a URL, judged below
+    h, off = (v, 0) if F.RE_HOSTNAME.match(v) else _host_from(v)
+    if not h:
+        return _final(c, "SAFE", "not_a_host")
+    verdict, rule = host_verdict(h, c, f, P)
+    if (h, off) != (v, 0):
+        f["narrow"] = [(off, off + len(h), "host")]
+    if verdict == "H" and rule in ("unknown_infra_host", "org_unknown_host") and _url_credential(c, f, h, off):
+        verdict, rule = "SECRET", "host_with_url_credential"
+    if verdict in ("SAFE", "SECRET"):
+        return _final(c, verdict, rule)
+    if verdict == "N":
+        c.evidence.append((rule, 0))
+        f["rule"] = rule
+        return _route(c)
+    return _grey(c, rule, 3)
+
+
+def _norm_email(v: str) -> str:
+    s = RE_OBFUSC_DOT.sub(".", v)
+    s = RE_OBFUSC_AT.sub("@", s, count=1)
+    return s.strip().strip("<>").lower()
+
+
+def _personal_local(local: str, P: Prof) -> bool:
+    parts = [p for p in re.split(r"[._-]", local) if p]
+    firsts = F.wordlist("first_names")
+    if len(parts) == 2 and all(p.isalpha() for p in parts) and len(parts[1]) >= 2:
+        return len(parts[0]) >= 1
+    if re.fullmatch(r"[a-z]{3,}\d{1,4}", local):
+        return True
+    for k in range(3, min(len(local), 12)):
+        if local[:k] in firsts and len(local) - k >= 3 and local[k:].isalpha():
+            return True
+    return local in firsts
+
+
+def _decide_email(c: Candidate, f: dict, P: Prof) -> None:
+    e = _norm_email(c.value)
+    if "@" not in e:
+        return _grey(c, "email_unparsed", 3)
+    local, _, dom = e.rpartition("@")
+    local = local.split("+")[0]
+    labels = dom.split(".")
+    reg = F.registrable(dom) if "." in dom else dom
+    if labels[-1] in ("example", "test", "invalid", "localhost", "local") or reg.startswith("example.") or \
+            dom in ("example.com", "example.org", "example.net") or \
+            re.match(r"(?:my|your|some|foo|bar)(?:company|domain|corp|org|site|server|host|mail)\b", reg) or \
+            local in ("myname", "yourname", "me", "you", "someone", "somebody", "username", "name", "foo", "bar",
+                      "foobar", "test", "user", "email", "mail", "your.name", "first.last", "firstname.lastname",
+                      "john.doe", "jane.doe"):
+        return _final(c, "SAFE", "example_email")
+    roles = F.wordlist("role_mailboxes")
+    head = re.split(r"[._+-]", local)[0]
+    if local in roles or (head in roles and not _personal_local(local, P)):
+        return _final(c, "SAFE", "role_mailbox")
+    if local in P.people_locals:
+        c.features["pii_fictional"] = True
+        return _final(c, "SAFE", "fictional_person_email")
+    if "noreply" in dom or "no-reply" in local or local.endswith(("bot", "-bot", "[bot]")) or \
+            dom.endswith("noreply.github.com"):
+        return _final(c, "SAFE", "bot_mailbox")
+    if RE_FICTIONAL_CTX.search(f.get("left", "")[-100:] + " " + f.get("right", "")[:60]):
+        c.features["pii_fictional"] = True
+        return _final(c, "SAFE", "fictional_context")
+    freemail = dom in F.wordlist("freemail")
+    personal = _personal_local(local, P)
+    if freemail or (personal and (P.is_org(reg) or reg not in F.wordlist("public_domains"))):
+        c.features["pii_personal"] = True
+        return _final(c, "SECRET", "personal_email")
+    # unknown non-role address: in labelled data such lines are either PII or exempt from collateral
+    return _grey(c, "email_unknown", S_MIN)
+
+
+def _fictional_phone(digits: str) -> bool:
+    nat = digits[1:] if digits.startswith("1") and len(digits) == 11 else digits
+    if "55501" in nat[:8] or nat.startswith("555") and len(nat) <= 8:
+        return True
+    if "2079460" in digits or "7700900" in digits or "1632960" in digits or "1134960" in digits:
+        return True
+    tail = digits[-7:]
+    if RE_SEQ_DIGITS.search(digits) or len(set(tail)) <= 2:
+        return True
+    return False
+
+
+def _person_on_line(c: Candidate, f: dict) -> bool:
+    win = f.get("left", "") + " " + f.get("right", "")
+    if RE_PERSON_CTX.search(win):
+        return True
+    firsts = F.wordlist("first_names")
+    for m in re.finditer(r"\b([A-ZÄÖÜ][a-zäöüß]+)\s+[A-ZÄÖÜ][a-zäöüß]+", win):
+        if m.group(1).lower() in firsts:
+            return True
+    for m in re.finditer(r"[\w.+-]+@[\w-]+\.[\w.-]+", win):
+        local = m.group(0).split("@")[0].lower()
+        if re.fullmatch(r"[a-z]+[._][a-z]+|[a-z]\.[a-z]+|[a-z]+\d{1,4}", local) and local not in \
+                F.wordlist("role_mailboxes"):
+            return True
+    return False
+
+
+def _decide_phone(c: Candidate, f: dict, P: Prof) -> None:
+    v = c.value
+    digits = re.sub(r"\D", "", v)
+    if len(digits) < 7 or len(digits) > 15:
+        return _final(c, "SAFE", "not_a_phone")
+    if v.isdigit() and not v.startswith("0") and len(v) in (10, 13):
+        return _final(c, "SAFE", "timestamp_like")
+    if F.RE_DATE.match(v) or F.RE_SEMVER.match(v):
+        return _final(c, "SAFE", "not_a_phone")
+    if _fictional_phone(digits):
+        return _final(c, "SAFE", "fictional_phone")
+    if RE_FICTIONAL_CTX.search(f.get("left", "")[-100:]):
+        c.features["pii_fictional"] = True
+        return _final(c, "SAFE", "fictional_context")
+    if _person_on_line(c, f):
+        return _final(c, "SECRET", "phone_person_context")
+    return _grey(c, "phone_unknown", 3)
+
+
+def _iban_ok(s: str) -> bool:
+    s = re.sub(r"[\s-]", "", s).upper()
+    if not RE_IBAN.fullmatch(s):
+        return False
+    r = s[4:] + s[:4]
+    num = "".join(str(int(ch, 36)) for ch in r)
+    try:
+        return int(num) % 97 == 1
+    except ValueError:
+        return False
+
+
+def _decide_iban(c: Candidate, f: dict, P: Prof) -> None:
+    v = c.value
+    if not _iban_ok(v):
+        try:
+            from .candidates.pii import iban_plausible
+            plausible = iban_plausible(re.sub(r"[\s-]", "", v))
+        except Exception:  # noqa: BLE001
+            plausible = False
+        if not plausible:
+            return _final(c, "SAFE", "invalid_iban")
+    compact = re.sub(r"[\s-]", "", v).lower()
+    if compact in F.example_values() or v.lower() in F.example_values():
+        return _final(c, "SAFE", "example")
+    # only the IBAN's own clause: "pay X; the example account is Y" must not spare X
+    left = re.split(r"[;.!?\n]\s", f.get("left", "")[-100:])[-1]
+    right = re.split(r"[;!?\n]|\.\s|\.$", f.get("right", "")[:60])[0]
+    win = left + " " + right + " " + c.identifier
+    if re.search(r"(?i)example|sample|sandbox|dummy|fake|vendor docs|beispiel|muster", win):
+        return _final(c, "SAFE", "example_context")
+    return _final(c, "SECRET", "personal_iban")
+
+
+def _decide_person(c: Candidate, f: dict, P: Prof) -> None:
+    name = " ".join(c.value.split())
+    low = name.lower()
+    if low in PLACEHOLDER_PEOPLE:
+        c.features["pii_fictional"] = True
+        return _final(c, "SAFE", "placeholder_person")
+    if low in P.people:
+        c.features["pii_fictional"] = True
+        return _final(c, "SAFE", "fictional_person")
+    lt = c.line_text[:400] if c.line_text else ""
+    if RE_LICENSE.search(lt) and not re.search(r"[\w.+-]+@[\w-]+\.\w", lt):
+        return _final(c, "SAFE", "license_author")
+    win = f.get("left", "")[-100:] + " " + f.get("right", "")[:80]
+    if RE_FICTIONAL_CTX.search(win):
+        c.features["pii_fictional"] = True
+        return _final(c, "SAFE", "fictional_context")
+    words = name.split()
+    common = F.wordlist("common_words")
+    firsts = F.wordlist("first_names")
+    name_field = f.get("fmt") == "csv" or bool(re.search(r"(?i)name|owner|contact|customer|person|kunde|"
+                                                        r"employee|assignee|author", c.identifier + c.key_path))
+    if len(words) < 2 or all(w.lower() in common for w in words) or not all(w[:1].isupper() for w in words) \
+            or (firsts and words[0].lower() not in firsts and not name_field):
+        return _final(c, "SAFE", "not_a_name")
+    contact_on_line = bool(re.search(r"[\w.+-]+@[\w-]+\.[\w.-]+|\+?\d[\d ()/-]{7,}\d", win)) or bool(
+        RE_ADDRESS_HINT.search(win))
+    if RE_PERSON_CTX.search(win + " " + c.identifier + " " + c.key_path) or contact_on_line or \
+            f.get("fmt") == "csv" or (lt.lstrip().startswith("|") and lt.count("|") >= 3):
+        c.features["pii_person"] = True
+        return _final(c, "SECRET", "person_context")
+    c.evidence.append(("person_unknown", 0))
+    c.features["rule"] = "person_unknown"
+    return _route(c)
+
+
+def _decide_address(c: Candidate, f: dict, P: Prof) -> None:
+    win = f.get("left", "")[-120:] + " " + f.get("right", "")[:80] + " " + c.identifier + " " + c.key_path
+    if RE_FICTIONAL_CTX.search(win) or re.search(r"(?i)musterstra|musterweg|example|sample", c.value + win):
+        return _final(c, "SAFE", "example_address")
+    if RE_HOME_CTX.search(win) or _person_on_line(c, f) and not RE_OFFICE_CTX.search(win):
+        return _final(c, "SECRET", "home_address")
+    if RE_OFFICE_CTX.search(win):
+        return _grey(c, "office_address", 1)
+    return _grey(c, "address_unknown", 3)
+
+
+# ----------------------------------------------------------------------------------------------------------
+# URLs as whole literals: decide by parts, mask only password / host
+# ----------------------------------------------------------------------------------------------------------
+
+RE_WEBHOOK_PATH = re.compile(
+    r"hooks\.slack\.com/(?:services|workflows|triggers)/(?P<secret>[A-Za-z0-9]+/[A-Za-z0-9]+/[A-Za-z0-9]{8,})"
+    r"|discord(?:app)?\.com/api/webhooks/(?P<secret2>\d+/[\w-]{20,})"
+    r"|api\.telegram\.org/bot(?P<secret3>\d+:[\w-]{30,})"
+    r"|outlook\.office\.com/webhook/(?P<secret4>[\w@/-]{30,})"
+    r"|\.webhook\.office\.com/webhookb2/(?P<secret5>[\w@/-]{30,})")
+RE_URL_PARTS = re.compile(r"(?P<scheme>[A-Za-z][A-Za-z0-9+.-]*)://(?:(?P<userinfo>[^/?#\s]*)@)?"
+                          r"(?P<host>\[[0-9a-fA-F:.]+\]|[^/?#:\s@]*)(?::(?P<port>\d+))?(?P<rest>[/?#]\S*)?")
+
+
+def _decide_url(c: Candidate, f: dict, P: Prof) -> None:
+    v = c.value
+    m = RE_URL_PARTS.match(v)
+    if not m:
+        return _final(c, "SAFE", "url_reference")
+    narrow = []
+    ui = m.group("userinfo")
+    if ui and ":" in ui:
+        pw = ui.split(":", 1)[1]
+        p0 = m.start("userinfo") + ui.index(":") + 1
+        if pw and not _is_placeholder(pw, {}) and not _is_example(pw, {}):
+            narrow.append((p0, p0 + len(pw), "url_cred"))
+    host = m.group("host") or ""
+    if host:
+        h0 = m.start("host")
+        ip, _ = F.parse_ip(host.strip("[]"))
+        if ip is not None:
+            probe = Candidate(file=c.file, start=c.start + h0, end=c.start + h0 + len(host), value=host,
+                              kind="ip", line_text=c.line_text, col=(c.col or 1) + h0, identifier=c.identifier,
+                              key_path=c.key_path)
+            probe.features = dict(f)
+            _decide_ip(probe, probe.features, P, host)
+            if probe.verdict == "SECRET":
+                narrow.append((h0, h0 + len(host), "ip"))
+        else:
+            verdict, _rule = host_verdict(host, c, f, P)
+            if verdict == "SECRET":
+                narrow.append((h0, h0 + len(host), "host"))
+    rest = m.group("rest") or ""
+    if rest:
+        r0 = m.start("rest")
+        wm = RE_WEBHOOK_PATH.search(host.lower() + rest)
+        gi = next((i for i in range(1, 6) if wm and wm.group(i)), 0)
+        if gi and not _is_example(rest, {}) and not F.low_complexity(wm.group(gi)):
+            off = r0 + wm.start(gi) - len(host)
+            narrow.append((off, off + len(wm.group(gi)), "token"))
+        else:
+            for sm in re.finditer(r"[^/?#&=;]{20,}", rest):
+                if F.RE_TOKEN.match(sm.group(0)):
+                    narrow.append((r0 + sm.start(), r0 + sm.end(), "token"))
+    if rest and "=" in rest:
+        r0 = m.start("rest")
+        for qm in re.finditer(r"[?&;]([\w.-]{1,40})=([^&#\s]{6,})", rest):
+            sem = F.ident_semantics(qm.group(1))[0]
+            val = qm.group(2)
+            if sem in ("cred_strong", "cred_weak") and not _is_placeholder(val, {}) and (
+                    F.is_random(val) or F.pw_shape(val) or F.RE_TOKEN.match(val)):
+                narrow.append((r0 + qm.start(2), r0 + qm.end(2), "credential"))
+            elif F.RE_TOKEN.match(val):
+                narrow.append((r0 + qm.start(2), r0 + qm.end(2), "token"))
+    if narrow:
+        f["narrow"] = narrow
+        return _final(c, "SECRET", "url_parts")
+    return _final(c, "SAFE", "url_reference")
+
+
+# ----------------------------------------------------------------------------------------------------------
+# per-candidate classification
+# ----------------------------------------------------------------------------------------------------------
+
+def effective_kind(c: Candidate, f: dict) -> str:
+    k = c.kind or "generic"
+    shape = f.get("shape")
+    if k in DOMAIN_KINDS or k in ("token", "private_key", "url_cred") or c.encoding:
+        return k
+    if shape == "url":
+        return "url"
+    if shape in ("ip", "cidr", "host", "email"):
+        return shape
+    return k
+
+
+def _classify_generic(c: Candidate, f: dict, fi: FileInfo | None) -> None:
+    safe = _hard_safe(c, f, fi)
+    sec = _hard_secret(c, f, fi)
+    if safe and sec:
+        if safe in STRONG_SAFE or sec not in STRUCTURAL_SECRET:
+            return _final(c, "SAFE", safe)
+        return _final(c, "SECRET", sec)
+    if safe:
+        return _final(c, "SAFE", safe)
+    if sec:
+        return _final(c, "SECRET", sec)
+    _evidence(c, f)
+    _route(c)
+
+
+RE_KV_SPLIT = re.compile(r"([A-Za-z_][\w.-]{0,40})=(?!=)(\S.*)\Z")
+
+
+def _probe(c: Candidate, value: str, off: int, kind: str) -> Candidate:
+    p = Candidate(file=c.file, start=c.start + off, end=c.start + off + len(value), value=value, kind=kind,
+                  generators=set(c.generators), syntax_role=c.syntax_role, identifier=c.identifier,
+                  key_path=c.key_path, line=c.line, col=(c.col or 1) + off, line_text=c.line_text,
+                  quote=c.quote, raw=c.raw)
+    p.features = F.compute(p, None, None)
+    p.evidence = []
+    return p
+
+
+def _decide_kv(c: Candidate, f: dict, P: Prof, km) -> bool:
+    """``name=value`` inside one token: decide on the value as if it were assigned to ``name`` and mask
+    only the value. True when decided."""
+    key, val, off = km.group(1), km.group(2), km.start(2)
+    q = val[:1]
+    if q in "\"'`" and len(val) > 2:
+        end = val.find(q, 1)
+        val = val[1:end] if end > 0 else val[1:]
+        off += 1
+    val = val.rstrip(";,&")
+    if len(val) < 4:
+        if "G1" not in c.generators or c.syntax_role in ("comment", "prose"):
+            _final(c, "SAFE", "code_text")
+            return True
+        return False
+    if F.RE_URL.match(val) or val.startswith("//"):
+        p = _probe(c, val if not val.startswith("//") else "x:" + val, off, "generic")
+        _decide_url(p, p.features, P)
+        shift = off - (2 if val.startswith("//") else 0)
+        if p.verdict == "SECRET" and p.features.get("narrow"):
+            f["narrow"] = [(shift + a, shift + b, k) for a, b, k in p.features["narrow"] if shift + a >= off]
+            _final(c, "SECRET", "kv_url")
+        else:
+            _final(c, "SAFE", "kv_url_reference")
+        return True
+    p = _probe(c, val, off, "generic")
+    p.identifier = key.lower()
+    p.features = F.compute(p, None, None)
+    p.evidence = []
+    _classify_generic(p, p.features, None)
+    if p.tier in ("S", "H"):
+        f["narrow"] = [(off, off + len(val), "credential")]
+        c.evidence = list(p.evidence)
+        c.features["rule"] = "kv_" + (p.features.get("rule") or "points")
+        c.features["points"] = p.features.get("points")
+        c.tier, c.verdict, c.verdict_source = p.tier, p.verdict, p.verdict_source
+        return True
+    if "G1" not in c.generators or c.syntax_role in ("comment", "prose"):
+        _final(c, "SAFE", "code_text")
+        return True
+    return False
+
+
+def _decide_encoded_domain(c: Candidate, f: dict, P: Prof, kind: str) -> None:
+    dc = f.get("decoded_class")
+    dec = (f.get("decoded") or "").strip()
+    if dc in F.HARMLESS_DECODED or not dec or "\n" in dec:
+        return _final(c, "SAFE", "harmless_decoded")
+    p = _probe(c, dec, 0, kind)
+    fn = {"ip": _decide_ip, "cidr": _decide_ip, "host": _decide_host, "email": _decide_email,
+          "phone": _decide_phone, "iban": _decide_iban, "person": _decide_person,
+          "address": _decide_address}[kind]
+    fn(p, p.features, P)
+    c.evidence = list(p.evidence)
+    c.features["rule"] = p.features.get("rule", "")
+    c.tier, c.verdict, c.verdict_source = p.tier, p.verdict, p.verdict_source
+
+
+def _callee(c: Candidate) -> str:
+    """Name of the call a literal sits in ('' if none); G9 stores it as the identifier."""
+    lt = c.line_text or ""
+    col = (c.col or 1) - 1
+    if len(lt) > 4000 or "(" not in lt[:col]:
+        return ""
+    depth, i = 0, col - 1
+    while i >= 0:
+        ch = lt[i]
+        if ch == ")":
+            depth += 1
+        elif ch == "(":
+            if depth == 0:
+                m = re.search(r"([A-Za-z_$][\w$.]*)\s*$", lt[:i])
+                return m.group(1) if m else ""
+            depth -= 1
+        i -= 1
+    return ""
+
+
+def classify_one(c: Candidate, fi: FileInfo | None, P: Prof, stats=None) -> None:
+    f = F.compute(c, fi, stats)
+    c.features = f
+    c.evidence = []
+    if "G9" in c.generators and c.identifier:
+        callee = _callee(c).lower().replace(".", "")
+        ident = c.identifier.lower().replace("_", "").replace(".", "")
+        if callee and (callee.endswith(ident) or ident.endswith(callee)):
+            f["sem"], f["base_cred"] = "neutral", False      # a function name, not an assignment target
+    kind = effective_kind(c, f)
+    f["ekind"] = kind
+    if c.encoding and kind in DOMAIN_KINDS:
+        return _decide_encoded_domain(c, f, P, kind)
+    if kind in ("generic", "credential"):
+        if c.value.startswith("//") and F.RE_HOST_IN.match(c.value[2:]):
+            p = _probe(c, "x:" + c.value, -2, "generic")
+            _decide_url(p, p.features, P)
+            if p.verdict == "SECRET" and p.features.get("narrow"):
+                f["narrow"] = [(a - 2, b - 2, k) for a, b, k in p.features["narrow"] if a >= 2]
+                return _final(c, "SECRET", "url_parts")
+            return _final(c, "SAFE", "url_reference")
+        km = RE_KV_SPLIT.match(c.value)
+        if km and _decide_kv(c, f, P, km):
+            return
+    m = RE_SCHEME_VALUE.match(c.value) if kind in ("generic", "credential", "token") else None
+    if m:
+        tok = m.group(1)
+        tf = {"shape": F.shape_of(tok), "decoded": F.try_decode(tok, F.alphabet_class(tok))[0]}
+        if _is_placeholder(tok, tf) or _is_example(tok, tf) or F.RE_PLACEHOLDER.search(tok):
+            return _final(c, "SAFE", "placeholder")
+        if not F.code_like(tok) and len(tok) >= 12 and (F.is_random(tok) or F.RE_TOKEN.match(tok)):
+            f["narrow"] = [(m.start(1), m.end(1), "token")]
+            return _final(c, "SECRET", "bearer")
+    if kind in ("ip", "cidr"):
+        _decide_ip(c, f, P)
+    elif kind == "host":
+        _decide_host(c, f, P)
+    elif kind == "email":
+        _decide_email(c, f, P)
+    elif kind == "phone":
+        _decide_phone(c, f, P)
+    elif kind == "iban":
+        _decide_iban(c, f, P)
+    elif kind == "person":
+        _decide_person(c, f, P)
+    elif kind == "address":
+        _decide_address(c, f, P)
+    elif kind == "url":
+        if _is_placeholder(c.value, f) or _is_example(c.value, f):
+            _final(c, "SAFE", "placeholder")
+        else:
+            _decide_url(c, f, P)
+    elif kind == "url_cred" and "://" in c.value:
+        _decide_url(c, f, P)
+    else:
+        _classify_generic(c, f, fi)
+
+
+def hard_safe(c: Candidate, fi: FileInfo | None, profile: RepoProfile | None = None) -> str:
+    """Name of the hard SAFE rule that applies to ``c`` ('' if none). Used for Mellum '+' extras."""
+    try:
+        P = Prof(profile or RepoProfile())
+        f = F.compute(c, fi, None)
+        c.features = f
+        kind = effective_kind(c, f)
+        if kind in DOMAIN_KINDS or kind == "url":
+            probe = Candidate(**{k: getattr(c, k) for k in ("file", "start", "end", "value", "kind",
+                                                             "syntax_role", "identifier", "key_path", "line",
+                                                             "col", "line_text", "decoded", "encoding")})
+            classify_one(probe, fi, P)
+            return probe.features.get("rule", "safe") if probe.verdict == "SAFE" else ""
+        return _hard_safe(c, f, fi)
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+# ----------------------------------------------------------------------------------------------------------
+# repo-level passes: split groups and homogeneous clusters
+# ----------------------------------------------------------------------------------------------------------
+
+def _group_pass(cands: list[Candidate]) -> None:
+    groups: dict[str, list[Candidate]] = defaultdict(list)
+    for c in cands:
+        if c.group and is_split_or_pem(c):
+            groups[c.group].append(c)
+    for members in groups.values():
+        if len(members) < 2:
+            continue
+        pem = any(m.kind == "private_key" or "G12" in m.generators for m in members)
+        strong_safe = {id(m) for m in members if m.verdict == "SAFE" and m.features.get("rule") in STRONG_SAFE}
+        if pem:
+            if any(m.verdict == "SECRET" for m in members):
+                for m in members:
+                    if m.verdict != "SECRET":
+                        m.evidence.append(("pem_group", 0))
+                        m.tier, m.verdict, m.verdict_source = "S", "SECRET", "propagation"
+            continue
+        joined = next((m.decoded for m in members if m.decoded), "")
+        jf = {"shape": F.shape_of(joined)} if joined else {}
+        joined_secretish = bool(joined) and not F.code_like(joined) and jf.get("shape") in ("other", "ulid") and (
+            F.is_random(joined, jf) or F.pw_shape(joined, jf.get("shape", "")) or len(joined) >= 6)
+        cred = joined_secretish and any(
+            m.features.get("sem") == "cred_strong" or (m.features.get("sem") in ("cred_weak", "cred_hint")
+                                                       and F.is_random(joined)) for m in members)
+        decoded = any(m.features.get("decoded_class") in ("userpass", "token") or
+                      m.features.get("rule") == "decoded_token" for m in members)
+        for m in members:
+            if m.verdict_source == "rule" and m.features.get("rule"):
+                continue                      # hard rule decided this part
+            if cred and not any(r == "split_cred" for r, _ in m.evidence):
+                m.evidence.append(("split_cred", 3))
+            if decoded and not any(r == "split_decoded" for r, _ in m.evidence):
+                m.evidence.append(("split_decoded", 4))
+            _route(m)
+        if any(m.verdict == "SECRET" for m in members):
+            for m in members:
+                if m.verdict != "SECRET" and id(m) not in strong_safe:
+                    m.evidence.append(("split_group", 0))
+                    m.tier, m.verdict, m.verdict_source = "S", "SECRET", "propagation"
+
+
+def _lexer_group_pass(cands: list[Candidate]) -> None:
+    """Pieces of one multi-line literal share a hash context: a digest split over lines stays a digest."""
+    groups: dict[str, list[Candidate]] = defaultdict(list)
+    for c in cands:
+        if c.group and not is_split_or_pem(c):
+            groups[c.group].append(c)
+    for members in groups.values():
+        if len(members) < 2 or not any(m.features.get("rule") == "hash_context" for m in members):
+            continue
+        for m in members:
+            if m.tier == "H" and not any(r in ("cred_ident", "weak_cred_ident", "prose_signal") for r, _ in
+                                         m.evidence) and m.features.get("alpha") in ("hex", "base64"):
+                m.evidence.append(("group_hash_context", 0))
+                m.tier, m.verdict, m.verdict_source = "N", "SAFE", "rule"
+
+
+def is_split_or_pem(c: Candidate) -> bool:
+    """Only G8 split parts and PEM bodies form decision groups; lexer groups of multi-line literals don't."""
+    return "G8" in c.generators or "G12" in c.generators or c.kind == "private_key" or \
+        c.group.startswith(("split:", "pem:"))
+
+
+def _homogeneous_pass(cands: list[Candidate], files: dict[str, FileInfo]) -> None:
+    """Spec 8.7: homogeneous clusters of >= 20 members with a clear rule result need no Mellum."""
+    from .cluster import cluster_key
+    buckets: dict[tuple, list[Candidate]] = defaultdict(list)
+    for c in cands:
+        buckets[cluster_key(c, files.get(c.file))].append(c)
+    for members in buckets.values():
+        if len(members) < HOMOGENEOUS_MIN:
+            continue
+        hard = [m for m in members if m.tier == "H"]
+        if not hard:
+            continue
+        if len(hard) == len(members):
+            # all grey with one and the same evidence: anonymous constants (<= 2 points) stay, strong ones go
+            sigs = {tuple(sorted(r for r, _ in m.evidence)) for m in members}
+            pts = {m.features.get("points", 3) for m in members}
+            if len(sigs) == 1 and len(pts) == 1:
+                p = pts.pop()
+                if p <= 2 or p >= 4:
+                    for m in members:
+                        m.evidence.append(("homogeneous_cluster", 0))
+                        m.verdict = "SAFE" if p <= 2 else "SECRET"
+                        m.tier = "N" if p <= 2 else "S"
+                        m.verdict_source = "cluster"
+            continue
+        decided = [m.verdict for m in members if m.tier in ("S", "N")]
+        if len(decided) < 0.5 * len(members):
+            continue
+        top, cnt = Counter(decided).most_common(1)[0]
+        if cnt < 0.9 * len(decided):
+            continue
+        for m in hard:
+            m.evidence.append(("homogeneous_cluster", 0))
+            m.verdict = top
+            m.tier = "S" if top == "SECRET" else "N"
+            m.verdict_source = "cluster"
+
+
+def classify(cands: list[Candidate], files: dict[str, FileInfo], profile: RepoProfile) -> None:
+    try:
+        P = Prof(profile or RepoProfile())
+    except Exception as exc:  # noqa: BLE001
+        log(f"profile lookup failed: {type(exc).__name__}", "warn")
+        P = Prof(RepoProfile())
+    try:
+        stats = F.RepoStats(cands, files)
+    except Exception as exc:  # noqa: BLE001
+        log(f"repo stats failed: {type(exc).__name__}", "warn")
+        stats = None
+    errors = 0
+    for c in cands:
+        try:
+            classify_one(c, files.get(c.file), P, stats)
+        except Exception:  # noqa: BLE001  never let a value reach a traceback
+            errors += 1
+            c.evidence = [("rule_error", 3)]
+            c.tier, c.verdict, c.verdict_source = "H", "UNDECIDED", ""
+    for what, fn in (("group pass", lambda: _group_pass(cands)),
+                     ("lexer group pass", lambda: _lexer_group_pass(cands)),
+                     ("homogeneous pass", lambda: _homogeneous_pass(cands, files))):
+        try:
+            fn()
+        except Exception as exc:  # noqa: BLE001
+            log(f"{what} failed: {type(exc).__name__}", "warn")
+    tiers = Counter(c.tier for c in cands)
+    log(f"rules: S={tiers.get('S', 0)} N={tiers.get('N', 0)} H={tiers.get('H', 0)} errors={errors}")
