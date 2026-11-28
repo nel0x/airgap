@@ -84,3 +84,57 @@ def test_public_ip_without_ownership_signal_is_kept():
     c = cand(fi, "84.200.69.80", kind="ip", gens=("G10",), role="prose")
     classify([c], [fi])
     assert c.tier == "N", c.evidence
+
+
+def _pipeline_cands(rel: str, text: str):
+    from airgap import io as aio, pipeline, profile, rules
+    fi = aio.make_fileinfo(rel, text.encode())
+    cands = pipeline.gather([fi])
+    rules.classify(cands, {fi.rel: fi}, profile.build([fi]))
+    return cands
+
+
+@pytest.mark.parametrize("rel,text", [
+    ("deploy/nginx.conf", "upstream api {\n    server queue-broker.fenwick-ops.io:8443;\n}\n"),
+    ("deploy/stack.yml", "services:\n  api:\n    environment:\n      CACHE_HOST: redis-cache.fenwick-ops.io\n"),
+])
+def test_infra_host_in_deployment_file_is_masked_by_rule(rel, text):
+    hosts = [c for c in _pipeline_cands(rel, text) if c.value.endswith("fenwick-ops.io") and c.kind == "host"]
+    assert hosts and all(c.tier == "S" for c in hosts), [(c.tier, c.evidence) for c in hosts]
+
+
+def test_infra_host_in_test_code_stays_grey():
+    text = 'def test_ping():\n    assert ping("queue-broker.fenwick-ops.io") is True\n'
+    hosts = [c for c in _pipeline_cands("tests/test_net.py", text) if c.kind == "host"]
+    assert hosts and all(c.tier == "H" for c in hosts), [(c.tier, c.evidence) for c in hosts]
+
+
+def test_phone_without_a_person_is_kept_by_rule():
+    cands = [c for c in _pipeline_cands("src/app/settings.py", 'SUPPORT_LINE = "+49 30 5550 4127"\n')
+             if c.kind == "phone"]
+    assert cands and all(c.tier == "N" for c in cands), [(c.tier, c.evidence) for c in cands]
+
+
+def test_frequent_opaque_value_is_kept_by_rule():
+    """The same opaque value under neutral names all over a repo is an id, not a credential."""
+    line = 'ref = "q7Zk2mPx9LwT4vBn"\n'
+    text = "".join(f'item_{i} = {{"node": "q7Zk2mPx9LwT4vBn"}}\n' for i in range(12))
+    cands = [c for c in _pipeline_cands("src/catalog.py", text + line) if c.value == "q7Zk2mPx9LwT4vBn"]
+    assert cands and all(c.tier != "S" for c in cands), [(c.tier, c.evidence) for c in cands]
+    freq = [c for c in cands if any(r == "frequent_value" for r, _ in c.evidence)]
+    assert all(c.tier == "N" for c in freq), [(c.tier, c.evidence) for c in freq]
+
+
+def test_url_userinfo_is_not_read_as_an_assignment():
+    """scheme://user:pw@host/path - only the password (and a non-public host) is masked, not "pw@host/path"."""
+    from airgap import decide, io as aio, pipeline, profile, rules
+    text = ("def test_a():\n"
+            "    assert f() == 'https://ci-token:4821@github.com/acme-tools/widget.git'\n"
+            "    conf = 'ci-token: Rk7!pQ2z@x9'\n")
+    fi = aio.make_fileinfo("tests/test_scm.py", text.encode())
+    cands = pipeline.gather([fi])
+    prof = profile.build([fi])
+    rules.classify(cands, {fi.rel: fi}, prof)
+    values = {s.value for s in decide.finalize(cands, [], {}, [], {fi.rel: fi}, prof)}
+    assert "4821" in values and "Rk7!pQ2z@x9" in values
+    assert not any("github.com" in v for v in values), values

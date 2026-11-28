@@ -24,7 +24,7 @@ HOMOGENEOUS_MIN = 20
 
 DOMAIN_KINDS = ("ip", "cidr", "host", "email", "phone", "iban", "address", "person")
 # SAFE rules that beat every SECRET rule (spec 8.1 / 8.9: placeholder and public example win)
-STRONG_SAFE = frozenset({"placeholder", "example", "low_complexity", "password_hash", "encrypted",
+STRONG_SAFE = frozenset({"placeholder", "placeholder_default", "example", "low_complexity", "password_hash", "encrypted",
                          "public_key", "public_token", "harmless_decoded"})
 # SECRET rules that beat the remaining ("soft") SAFE rules
 STRUCTURAL_SECRET = frozenset({"token_format", "private_key", "url_password", "basic_auth", "bearer",
@@ -141,8 +141,10 @@ RE_HASH_NAME = re.compile(r"md5|sha(?:1|224|256|384|512)|hash|digest|checksum|bc
 RE_TEST_TOKEN = re.compile(r"(?i)(?:^|[^a-z])(?:test|example|demo|dummy|fake|sample)(?:[^a-z]|$)")
 RE_TRUNCATED = re.compile(r"(?:\.\.\.|…|\[\.\.\.\])\Z")
 RE_ARN = re.compile(r"arn:aws[\w-]*:[a-z0-9-]+:[a-z0-9-]*:\d{0,12}:")
-RE_PLACEHOLDER_DEFAULT = re.compile(r"\$\{[A-Za-z_][\w.]*:-?\Z")
+RE_PLACEHOLDER_DEFAULT = re.compile(r"\$\{[A-Za-z_][\w.]*:[-=?+]?\Z")
 RE_SEQ_LETTERS = re.compile(r"abcde|bcdef|cdefg|fghij|qwert|asdfg|zxcvb|12345")
+# documentation placeholders built from the alphabet and counting runs (abc123xyz, 123abc): no hard SECRET route
+RE_SEQ_PLACEHOLDER = re.compile(r"abc123|123abc|xyz123|123xyz")
 
 
 # ----------------------------------------------------------------------------------------------------------
@@ -270,7 +272,18 @@ def _calibration(c: Candidate, names: set) -> tuple[str, str]:
             # digests, ids, encoded blobs behind names that say nothing; padded base64 of key size is encoded
             # key material as often as not (mixed across the folds): Mellum decides
             return "opaque_blob_without_signal", "N"
+    if "pair_second" in names and "prose_signal" in names and c.syntax_role == "prose":
+        return "second_of_pair_after_signal", "S"     # "login is <user> / <this>": the password slot of a pair
     # ---- not secret
+    # Weight-aware classes: Mellum2 was right on about 4 of 5 grey values of a labelled sample, so a class that
+    # is almost never a secret on the tuning folds AND on the holdout loses less when the rules keep it than
+    # when the model masks a fifth of it (and it saves the request).
+    if names == {"cred_ident", "dictionary_phrase"} and not prose:
+        return "dictionary_phrase_under_credential", "N"   # plain words under a credential name: defaults, labels
+    if names == {"frequent_value", "neutral_random", "random"} and not prose:
+        return "frequent_random_value", "N"                 # the same opaque value all over the repo: an id
+    if names == {"prose_signal"} and prose:
+        return "signal_without_value_shape", "N"            # a credential word nearby, a value with no shape of one
     if names <= _CAL_PLAIN_RANDOM and c.syntax_role == "prose" and f.get("fmt") in ("log", "markdown", "xml"):
         return "random_word_in_prose", "N"     # ids and digests in docs and logs; comments and plain-text files
                                                # had too few or too mixed members on the tuning folds: Mellum decides
@@ -292,6 +305,15 @@ def _calibration(c: Candidate, names: set) -> tuple[str, str]:
         return "no_ownership_signal", "N"
     if "unknown_infra_host" in names and c.syntax_role == "comment":
         return "host_mentioned_in_comment", "N"
+    if "unknown_infra_host" in names:
+        # an infrastructure-labelled host of an unknown zone: in deployment, HTTP and log files and in
+        # non-test source it is the project's own host far more often than not (A-C and D agree), and a
+        # missed one weighs double. Test code, XML, shell and data files stay grey.
+        fmt, frole = c.features.get("fmt"), c.features.get("role")
+        if fmt in ("conf", "http", "log", "yaml") or (fmt == "code" and frole == "source"):
+            return "infra_host_in_deployment_file", "S"
+    if "phone_unknown" in names:
+        return "phone_without_person", "N"      # no person on the line: 0 labelled secrets in 239 (A-C + D)
     return "", ""
 
 
@@ -483,6 +505,9 @@ def _hash_context(c: Candidate, f: dict) -> bool:
         RE_HASH_NAME.search("".join(f.get("ident_words") or ())))
 
 
+RE_URL_USERINFO_LEFT = re.compile(r"[A-Za-z][\w+.-]*://[^\s/@:\"'`]*:\s*$")
+
+
 def _hard_safe(c: Candidate, f: dict, fi: FileInfo | None) -> str:
     v = c.value
     n = len(v)
@@ -490,8 +515,16 @@ def _hard_safe(c: Candidate, f: dict, fi: FileInfo | None) -> str:
     shape = f.get("shape")
     if n > F.MAX_ANALYSE and c.kind != "private_key" and "G12" not in c.generators:
         return "too_long"
-    if _is_placeholder(v, f) or (RE_PLACEHOLDER_DEFAULT.search(f.get("left", "")[-60:]) and not F.RE_TOKEN.match(v)):
-        return "placeholder"              # ${DB_PASSWORD:fallback}: the default of a placeholder expression
+    if c.kind == "credential" and c.generators <= {"G3"} and RE_URL_USERINFO_LEFT.search(f.get("left", "")[-80:]) \
+            and "@" in v:
+        return "url_userinfo"             # scheme://user:pw@host/path read as "user: value": the URL rules judge it
+    if _is_placeholder(v, f):
+        return "placeholder"
+    if RE_PLACEHOLDER_DEFAULT.search(f.get("left", "")[-60:]) and not F.RE_TOKEN.match(v) and not f.get("random"):
+        # ${DB_PASSWORD:fallback}: the default of a placeholder expression is a development default, unless it
+        # is a random string (then it is the real value written as a fallback). The verdict comes from the
+        # place, not from the value, so it has its own name and does not overrule the same value elsewhere.
+        return "placeholder_default"
     if _is_example(v, f):
         return "example"
     if v.lower() in F.wordlist("common_credentials") and c.kind not in ("private_key", "token"):
@@ -640,7 +673,7 @@ def _hard_secret(c: Candidate, f: dict, fi: FileInfo | None) -> str:
         return "decoded_token"
     sem = f.get("sem")
     if sem in ("cred_strong", "cred_weak") and f.get("random") and f.get("dict_share", 0) < 0.25 \
-            and (c.syntax_role not in ("comment", "prose") or c.identifier):
+            and (c.syntax_role not in ("comment", "prose") or c.identifier) and not RE_SEQ_PLACEHOLDER.search(v.lower()):
         return "cred_random"
     return ""
 

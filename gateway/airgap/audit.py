@@ -28,6 +28,7 @@ import ast
 import bisect
 import dataclasses
 import difflib
+import time
 import json
 import re
 import warnings
@@ -134,7 +135,41 @@ def _in_token(lookup, i: int, j: int) -> bool:
     return k >= 0 and ends[k] >= j
 
 
-_IDENT = re.compile(r"[A-Za-z_$][A-Za-z0-9_$]*")
+_NAME_LIKE = re.compile(r"[A-Za-z_$]+")
+
+
+def _name_like(form: str) -> bool:
+    """Letters and underscores only: in code outside literals and comments such text is a name."""
+    return bool(_NAME_LIKE.fullmatch(form))
+
+
+A6_ONE_PASS_ABOVE = 2000     # forms per file: above this one literal matcher replaces one search per form
+
+
+def _find_all(text: str, form: str):
+    i = text.find(form)
+    while i >= 0:
+        yield i
+        i = text.find(form, i + 1)
+
+
+def _occurrences(text: str, forms: dict):
+    """(form, template span, start positions) for every form long enough to be repeated.
+
+    One ``str.find`` loop per form reads the file once per form: fine for a source file, minutes for a data
+    file with tens of thousands of values. Such a file is read once with a matcher over all its forms, which
+    reports the longest form starting at each position (a shorter form starting there lies inside it)."""
+    live = {f: t for f, t in forms.items() if len(f) >= MIN_OCC_LEN}
+    if len(live) <= A6_ONE_PASS_ABOVE:
+        for form, tmpl in live.items():
+            yield form, tmpl, _find_all(text, form)
+        return
+    found: dict[str, list[int]] = defaultdict(list)
+    for st, _e, key in Matcher(live).overlapping(text):
+        found[key].append(st)
+    for form, tmpl in live.items():
+        if form in found:
+            yield form, tmpl, found[form]
 
 
 def _a6_expand(spans, by_rel, forbidden, stats=None) -> int:
@@ -145,7 +180,10 @@ def _a6_expand(spans, by_rel, forbidden, stats=None) -> int:
     in code (a short value can sit inside a longer identifier). The original spans are never touched."""
     added = 0
     limit_on = (env(A6_LIMIT_ENV, "1").strip() or "1") != "0"
-    code_mode = env("GATEWAY_A6_CODE", "confirmed")   # confirmed | ident | tokens (experiment switch)
+    # ident (default): a name-like value (identifier-shaped, not random) is never repeated into code outside
+    # literals and comments, confirmed or not (there it is a name); "confirmed" = only unconfirmed values are limited,
+    # "tokens" = nothing is repeated outside tokens. Measured: no additional leak on dev for any of the three.
+    code_mode = env("GATEWAY_A6_CODE", "ident")
     for rel, lst in spans.items():
         try:
             fi = by_rel[rel]
@@ -165,12 +203,11 @@ def _a6_expand(spans, by_rel, forbidden, stats=None) -> int:
             lookup = _token_lookup(fi) if limit_on else None
             budget = 20000
             new = []
-            for form, tmpl in forms.items():
+            for form, tmpl, hits in _occurrences(text, forms):
                 L = len(form)
-                if L < MIN_OCC_LEN:
-                    continue
-                i = text.find(form)
-                while i >= 0 and budget > 0:
+                for i in hits:
+                    if budget <= 0:
+                        break
                     budget -= 1
                     j = i + L
                     k = bisect.bisect_right(starts, i) - 1
@@ -178,14 +215,13 @@ def _a6_expand(spans, by_rel, forbidden, stats=None) -> int:
                     if not inside and (i, j) not in forbidden[rel]:
                         if lookup is not None and not _in_token(lookup, i, j) and (
                                 form not in confirmed or code_mode == "tokens"
-                                or (code_mode == "ident" and _IDENT.fullmatch(form))):
+                                or (code_mode == "ident" and _name_like(form))):
                             if stats is not None:
                                 stats["a6_limited"] += 1
                         elif L >= WHOLE_TOKEN_BELOW or ((i == 0 or not _word(text[i - 1])) and
                                                         (j >= len(text) or not _word(text[j]))):
                             new.append(dataclasses.replace(tmpl, start=i, end=j, value=form, surrogate="",
                                                            encoding="", decoded="", quote="", raw=False))
-                    i = text.find(form, i + 1)
             if new:
                 lst.extend(new)
                 added += len(new)
@@ -438,11 +474,26 @@ def _simulate(files, spans, factory, used_values):
 
 LOCALITY_MAX_LINE = 2000     # A10 skips longer lines (quadratic diff)
 LOCALITY_ROUNDS = 4
+LOCALITY_SCAN_S = 4.0        # wall time of the first A10 scan; lines it did not reach are left out for good
+LOCALITY_START_S = 40.0      # A10 runs only with this much time left, a redraw round with LOCALITY_ROUND_S
+LOCALITY_ROUND_S = 20.0
+LOCALITY_MAX_TARGETS = 400   # redraws per round (each one is checked against every surrogate)
 
 
-def _bleeds(by_rel: dict[str, FileInfo], spans: dict[str, list[MaskSpan]]) -> list[tuple[str, str]]:
-    """A10: (value left of the gap, value right of it) for every diff segment outside all masked spans."""
-    out = []
+class _OutOfTime(Exception):
+    pass
+
+
+def _bleeds(by_rel: dict[str, FileInfo], spans: dict[str, list[MaskSpan]], only: set | None = None,
+            budget_s: float | None = None, stop_at: float | None = None, seen: set | None = None
+            ) -> list[tuple[str, str]]:
+    """A10: (value left of the gap, value right of it) for every diff segment outside all masked spans.
+
+    One character diff per masked line costs up to line length squared, so the scan has a time budget: lines
+    are taken shortest first, ``seen`` receives the (file, line) pairs that were compared, and a later call
+    passes them back as ``only`` so that two scans always cover the same lines. ``stop_at`` (monotonic time)
+    aborts a scan that must not be cut short, with _OutOfTime."""
+    work = []
     for rel, lst in spans.items():
         fi = by_rel.get(rel)
         if fi is None or not lst or not fi.line_starts:
@@ -451,22 +502,37 @@ def _bleeds(by_rel: dict[str, FileInfo], spans: dict[str, list[MaskSpan]]) -> li
         for sp in lst:
             by_line[fi.line_of(sp.start)].append(sp)
         for line, sps in by_line.items():
-            ls, le = fi.line_span(line)
-            if le - ls > LOCALITY_MAX_LINE:
+            if only is not None and (rel, line) not in only:
                 continue
-            a = fi.text[ls:le]
-            parts, cur = [], ls
-            for sp in sps:
-                parts += [fi.text[cur:sp.start], sp.surrogate]
-                cur = sp.end
-            parts.append(fi.text[cur:le])
-            b = "".join(parts)
-            masked = [(sp.start - ls, sp.end - ls) for sp in sps]
-            for op, i1, i2, _j1, _j2 in difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes():
-                if op in ("replace", "delete") and not any(s < i2 and i1 < e for s, e in masked):
-                    left = [sp for sp in sps if sp.end - ls <= i1]
-                    right = [sp for sp in sps if sp.start - ls >= i2]
-                    out.append((left[-1].value if left else "", right[0].value if right else ""))
+            ls, le = fi.line_span(line)
+            if le - ls <= LOCALITY_MAX_LINE:
+                work.append((le - ls, rel, line, ls, le, sps))
+    work.sort(key=lambda w: w[:3])
+    out = []
+    end = None if budget_s is None else time.monotonic() + budget_s
+    for n, (_len, rel, line, ls, le, sps) in enumerate(work):
+        if n % 16 == 0:
+            now = time.monotonic()
+            if stop_at is not None and now > stop_at:
+                raise _OutOfTime
+            if end is not None and now > end:
+                break
+        fi = by_rel[rel]
+        if seen is not None:
+            seen.add((rel, line))
+        a = fi.text[ls:le]
+        parts, cur = [], ls
+        for sp in sps:
+            parts += [fi.text[cur:sp.start], sp.surrogate]
+            cur = sp.end
+        parts.append(fi.text[cur:le])
+        b = "".join(parts)
+        masked = [(sp.start - ls, sp.end - ls) for sp in sps]
+        for op, i1, i2, _j1, _j2 in difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes():
+            if op in ("replace", "delete") and not any(s < i2 and i1 < e for s, e in masked):
+                left = [sp for sp in sps if sp.end - ls <= i1]
+                right = [sp for sp in sps if sp.start - ls >= i2]
+                out.append((left[-1].value if left else "", right[0].value if right else ""))
     return out
 
 
@@ -500,6 +566,13 @@ def apply(files: list[FileInfo], spans_by_file: dict[str, list[MaskSpan]], facto
     for _round in range(3):
         if not time_ok(20):
             stats["skipped_repairs"] += 1
+            if _round == 0 and time_ok(6):
+                # too late for the expansion and its repair rounds, but never too late for the two checks
+                # that keep a masked file parseable
+                stats["js_dropped"] += _js_guard(spans, by_rel, forbidden)
+                if _a7_parse(spans, by_rel, forbidden, orig_ok):
+                    stats["a7_files"] += 1
+                    spans = _renormalize(spans, by_rel)
             break
         n6 = _a6_expand(spans, by_rel, forbidden, stats)
         if n6:
@@ -525,6 +598,7 @@ def apply(files: list[FileInfo], spans_by_file: dict[str, list[MaskSpan]], facto
             if vs & vals:
                 unprotected.add(rel)
 
+    factory.deadline = deadline
     factory.assign(spans)
     strikes: dict[str, int] = defaultdict(int)
     file_strikes: dict[str, int] = defaultdict(int)
@@ -595,14 +669,16 @@ def apply(files: list[FileInfo], spans_by_file: dict[str, list[MaskSpan]], facto
             unprotected |= set(intended)
 
     # ---- A10: diff locality (only when the simulation above ended clean)
-    if spans and not unprotected and env("GATEWAY_A10", "on") != "off":
+    if spans and not unprotected and env("GATEWAY_A10", "on") != "off" and time_ok(LOCALITY_START_S):
         start_state = {sp.value: factory.by_value.get(sp.value) for lst in spans.values() for sp in lst}
         try:
             tried: dict[str, int] = defaultdict(int)
-            bleeds = _bleeds(by_rel, spans)
+            scanned: set = set()
+            bleeds = _bleeds(by_rel, spans, budget_s=LOCALITY_SCAN_S, seen=scanned)
             stats["a10_lines"] = len(bleeds)
+            stop_at = None if deadline is None else deadline.hard - 8.0
             for rnd in range(LOCALITY_ROUNDS):
-                if not bleeds or not time_ok(15):
+                if not bleeds or not time_ok(LOCALITY_ROUND_S):
                     break
                 # the right neighbour first, the left one when the right one was already redrawn
                 targets = []
@@ -612,14 +688,21 @@ def apply(files: list[FileInfo], spans_by_file: dict[str, list[MaskSpan]], facto
                         targets.append(pick[0])
                 if not targets:
                     break
-                before = {v: factory.by_value[v] for v in targets}
-                for v in targets:
+                before = {}
+                for v in targets[:LOCALITY_MAX_TARGETS]:
+                    if not time_ok(LOCALITY_ROUND_S - 5.0):
+                        break
+                    before[v] = factory.by_value[v]
                     tried[v] += 1
                     factory.redraw(v)
+                targets = list(before)
+                if not targets:
+                    break
                 used = {sp.value for lst in spans.values() for sp in lst}
                 _assign_surrogates(spans, factory)
                 outs2, bad_values, bad_files = _simulate(files, spans, factory, used)
-                after = _bleeds(by_rel, spans) if not (bad_values or bad_files) else None
+                after = (_bleeds(by_rel, spans, only=scanned, stop_at=stop_at)
+                         if not (bad_values or bad_files) else None)
                 if after is None or len(after) >= len(bleeds):
                     for v, s in before.items():           # no gain or not restorable: take the redraws back
                         factory._register(v, s)

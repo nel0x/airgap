@@ -107,3 +107,21 @@ def test_js_template_substitution_is_not_string():
     assert not any(a <= p and p + 7 <= b for a, b in regs)          # inside ${...}: code
     q = text.index("Vb7Qk2Lm")
     assert any(a <= q and q + 8 <= b for a, b in regs)              # template text: string
+
+
+def test_name_like_confirmed_value_is_not_repeated_into_identifiers():
+    """A confirmed value that reads like a name is repeated in literals and comments, not in code."""
+    val = "privateKey"
+    text = (f'SETTINGS = {{"signer": "{val}"}}\n'
+            f"self.{val} = load()\n"
+            f"# rotate {val} monthly\n")
+    fi = aio.make_fileinfo("svc.py", text.encode())
+    fi.fmt = "code"
+    i1 = text.index(val)
+    c0 = text.index("# rotate")
+    fi.token_spans = sorted([(i1, i1 + len(val)), (c0 + 1, len(text) - 1)])
+    sp = MaskSpan(fi.rel, i1, i1 + len(val), val, kind="credential", quote='"', confirmed=True)
+    outputs, _ = audit.apply([fi], {fi.rel: [sp]}, surrogates.Factory([fi], seed="a6"))
+    lines = outputs[fi.rel].decode().split("\n")
+    assert val not in lines[0] and val not in lines[2]
+    assert lines[1] == f"self.{val} = load()"

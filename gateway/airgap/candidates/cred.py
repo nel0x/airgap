@@ -195,6 +195,11 @@ _COOKIE_ATTRS = frozenset({"path", "domain", "expires", "max-age", "samesite", "
                            "version", "comment"})
 _CLI = re.compile(r"""(?<![\w\-])(?P<dash>--?)(?P<flag>[A-Za-z][\w.\-]{1,60}+)(?:=|[ \t]++)""")
 _CLI_P = re.compile(r"""(?<![\w\-])-p(?:[ \t]++)?(?P<v>[^\s"'\-][^\s"']*+)""")
+# Windows-style switches ``tool.exe /user:alice /password:<v>`` and PowerShell ``ConvertTo-SecureString '<v>'``:
+# the plain-text argument of the SecureString conversion is a password by construction
+_SLASH_SWITCH = re.compile(r"""(?<![\w/:.\-])/(?P<flag>[A-Za-z][\w\-]{1,40}+):(?P<v>[^\s"'/:]{1,256}+)""")
+_SECURE_STRING = re.compile(r"""(?i)ConvertTo-SecureString[ \t]++(?:-String[ \t]++)?(?P<q>['"])"""
+                            r"""(?P<v>[^'"\r\n]{1,256}+)(?P=q)""")
 _CLI_P_CTX = re.compile(r"(?:(?<![\w-])-u|--user|mysql|mysqldump|mysqladmin|sshpass|mariadb|-U)", re.I)
 _XML_EL = re.compile(r"<(?P<tag>[\w:.\-]{2,60}+)(?:[ \t][^<>\r\n]*+)?>(?P<v>[^<>\r\n]{4,512}+)</(?P=tag)>")
 _KEY_VALUE_ATTR = re.compile(r"""(?i)\bkey[ \t]*=[ \t]*"(?P<k>[^"\r\n]{1,80})"[ \t]+value[ \t]*=[ \t]*"""
@@ -263,9 +268,13 @@ def _g3_text(fi: FileInfo, idx: TokIndex, out: list, w: Watch) -> None:
         if v is None:
             continue
         s, e, quoted = v
+        ks = m.start("key")
+        if not quoted and op == ":" and s == p and e - s > 4 and text[s] in "-=?+" and text[max(0, ks - 2):ks] == "${":
+            s += 1                                 # ${NAME:-fallback}: the operator sign is not part of the value
         if not quoted:
             tok = idx.at(s)
-            in_text = tok is not None and tok.role in ("comment", "prose", "string_literal")
+            in_text = tok is not None and (tok.role in ("comment", "prose", "string_literal") or (
+                tok.role == "config_value" and (tok.start, tok.end) != (s, e)))
             if (code and not in_text) or op in (",", "==", "==="):
                 im = _IDENT_VALUE.fullmatch(text, s, min(e + 1, n))
                 if im is not None or _IDENT_VALUE.fullmatch(text, s, e) is not None:
@@ -338,6 +347,18 @@ def _g3_text(fi: FileInfo, idx: TokIndex, out: list, w: Watch) -> None:
 def _g3_cli(fi: FileInfo, out: list, w: Watch) -> None:
     text = fi.text
     n = len(text)
+    if ":" in text and "/" in text:
+        for m in _SLASH_SWITCH.finditer(text):
+            if not w.ok():
+                return
+            if credential_stem(m.group("flag")):
+                s, e = m.span("v")
+                if e - s >= 4:
+                    out.append(_cand(fi, s, e, _C, "G3", ident=m.group("flag"), role="cli_arg"))
+    if "ecureString" in text or "ECURESTRING" in text:
+        for m in _SECURE_STRING.finditer(text):
+            s, e = m.span("v")
+            out.append(_cand(fi, s, e, _C, "G3", ident="password", role="cli_arg"))
     if "-" not in text:
         return
     for m in _CLI.finditer(text):
@@ -478,6 +499,9 @@ def _g5_words(fi: FileInfo, lo: int, hi: int, out: list) -> None:
 
 _URL_CRED = re.compile(r"""://(?P<user>[^\s:/?#@'"`<>\\]{0,256}+):(?P<pw>[^\s/?#'"`<>\\]{1,256})"""
                        r"""@(?=[A-Za-z0-9\[_])""")
+# the host is a format placeholder: ``nats://user:pw@%s:%d``, ``redis://:pw@{host}``, ``amqp://u:pw@${HOST}``
+_URL_CRED_PH = re.compile(r"""://(?P<user>[^\s:/?#@'"`<>\\{}%$]{0,256}+):(?P<pw>[^\s/?#'"`<>\\{}%$@]{1,256}+)"""
+                          r"""@(?=%[-+0-9.]*[a-zA-Z]|\{[\w.:]*\}|\$\{?[A-Za-z_])""")
 _URL_TOKEN_USER = re.compile(r"""://(?P<tok>[A-Za-z0-9_\-.~%]{16,256}+)@(?=[A-Za-z0-9\[])""")
 _SCHEME_BEFORE = re.compile(r"[A-Za-z][A-Za-z0-9+.\-]{0,30}$")
 _DSN = re.compile(r"""(?<![\w.\-])(?P<user>[\w.\-]{1,64}+):(?P<pw>[^\s@'"`/]{1,128}+)@(?:tcp|unix|udp)\(""")
@@ -498,6 +522,12 @@ def _g4(fi: FileInfo, idx: TokIndex, out: list, w: Watch) -> None:
                 continue
             s, e = m.span("pw")
             out.append(_cand(fi, s, e, "url_cred", "G4", ident="url_password", role="url_part"))
+        if "@%" in text or "@{" in text or "@$" in text:
+            for m in _URL_CRED_PH.finditer(text):
+                if not _SCHEME_BEFORE.search(text, max(0, m.start() - 31), m.start()):
+                    continue
+                s, e = m.span("pw")
+                out.append(_cand(fi, s, e, "url_cred", "G4", ident="url_password", role="url_part"))
         for m in _URL_TOKEN_USER.finditer(text):
             tok = m.group("tok")
             if any(c.isdigit() for c in tok) and char_kinds(tok) >= 2 and len(tok) >= 16:

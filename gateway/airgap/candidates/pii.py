@@ -215,10 +215,24 @@ _ADDR_B = re.compile(
     rf"(?:\d{{5}}(?:-\d{{4}})?|[A-Z]{{1,2}}\d[A-Z\d]?[ ]?\d[A-Z]{{2}})(?![\w])")
 
 
+# German street names whose type is a separate word (``Lindauer Str. 12``, ``Alte Weberei Weg 3``) or that start
+# with a preposition (``Am Kirchberg 4``, ``An der Mühle 7``, ``Im Winkel 2``); both need number, ZIP and city
+_SEP_TYPES = ("str.", "straße", "strasse", "weg", "allee", "platz", "gasse", "ring", "damm", "ufer", "steig", "pfad",
+              "chaussee", "markt", "graben", "promenade")
+_PREP = (r"(?:Am|An[ ]+der|An[ ]+den|Auf[ ]+der|Auf[ ]+dem|Im|In[ ]+der|In[ ]+den|Zum|Zur|Hinter[ ]+der|"
+         r"Hinter[ ]+dem|Unter[ ]+den|Bei[ ]+der|Vor[ ]+dem|Alte|Alter|Altes|Neue|Neuer|Neues)")
+_ADDR_D = re.compile(
+    rf"(?<![\w])(?:[{_UP}][{_LO}'’.\-]+[ ]+){{1,2}}(?i:{'|'.join(re.escape(x) for x in _SEP_TYPES)})"
+    rf"(?![{_UP}{_LO}])[ ]+{_NUM}[ ]*,?[ ]*{_ZIPCITY}")
+_ADDR_E = re.compile(
+    rf"(?<![\w]){_PREP}[ ]+[{_UP}]{_WCH}{{1,28}}(?:[ ]+[{_UP}]{_WCH}{{1,28}})?[ ]+"
+    rf"\d{{1,3}}[a-z]?(?:[\-/]\d{{1,3}}[a-z]?)?[ ]*,[ ]*{_ZIPCITY}")
+
+
 def _address_spans(text: str, out: dict) -> None:
     if len(text) < 12 or not any(c.isdigit() for c in text):
         return
-    for rx in (_ADDR_A, _ADDR_B, _ADDR_C):
+    for rx in (_ADDR_A, _ADDR_B, _ADDR_C, _ADDR_D, _ADDR_E):
         for m in rx.finditer(text):
             out[(m.start(), m.end())] = "address"
 
