@@ -27,9 +27,10 @@ PROFILE_KEYS = ("internal_zones", "internal_hosts", "public_exceptions", "own_ci
 # Measured on the live model with invented cases: the answer quality comes from the model's thinking, not from
 # context. Surrounding lines and few-shot examples made verdicts worse and thinking longer; a compact rule text
 # plus the candidate's own line gave 29/29 at ~220 tokens per verdict (the old prompt needed ~1500).
-BATCH_MAX = 15             # items per thinking request (~12 s, ~3-4k tokens)
+BATCH_MAX = 8              # items per thinking request: measured ~700 tokens per hard verdict, ~300 tokens/s
 NOTHINK_BATCH = 40         # items per request without thinking (~1 s, ~55 tokens per verdict, less accurate)
-REQUESTS_PER_MIN = 6.0     # planning value: 6 thinking requests of ~5k tokens stay near 30k tokens per minute
+THINK_REQUEST_S = 20.0     # measured: ~700 tokens per hard value at ~300 tokens/s, 8 values per request
+REQUESTS_PER_MIN = 5.0     # planning value: 5 thinking requests of ~6k tokens stay near 30k tokens per minute
 TPM_SHARE = 0.6            # use at most this share of the key's tokens-per-minute limit (GATEWAY_TPM_SHARE)
 PROFILE_CHARS = 8000       # policy text sent with the profile call (~2000 tokens)
 LINE_WIDTH = 200
@@ -64,7 +65,7 @@ def _int_header(headers: dict, name: str) -> int | None:
         return None
     try:
         return int(float(str(v).strip()))
-    except ValueError:
+    except (ValueError, OverflowError):        # "inf" for "unlimited" must not cost the answer it came with
         return None
 
 
@@ -82,6 +83,17 @@ def _scoped_header(headers: dict, what: str, kind: str) -> int | None:
 
 
 # --------------------------------------------------------------------------------------------- client
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """A redirect would turn the POST into a GET without body and send the key to wherever it points: a 3xx
+    answer is reported as a failed request instead (no verdict, the candidates are masked)."""
+
+    def redirect_request(self, *args, **kwargs):  # noqa: D102
+        return None
+
+
+_OPENER = urllib.request.build_opener(_NoRedirect)      # keeps the default handlers (HTTPS_PROXY included)
+
 
 class Client:
     """Thread-safe chat client. ``enabled`` is False without MELLUM_KEY; every method then returns None."""
@@ -215,7 +227,7 @@ class Client:
             "User-Agent": "airgap-gateway/1.0",
         })
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            with _OPENER.open(req, timeout=timeout) as resp:
                 body = resp.read()
                 return resp.status, body, {k.lower(): v for k, v in resp.headers.items()}
         except urllib.error.HTTPError as e:
@@ -251,6 +263,17 @@ class Client:
             text = ""
         return _strip_thinking(text), used
 
+    @staticmethod
+    def _body_stats(body: bytes) -> str:
+        """Counters of one response for the debug log (numbers and the finish reason only)."""
+        try:
+            data = json.loads(body.decode("utf-8", "replace"))
+            u = data.get("usage") or {}
+            fin = str((data.get("choices") or [{}])[0].get("finish_reason") or "?")[:12]
+            return f"out={int(u.get('completion_tokens') or 0)} finish={fin}"
+        except Exception:  # noqa: BLE001
+            return "out=? finish=?"
+
     # ---- public call
 
     def complete(self, prompt: str, max_tokens: int, think: bool = True) -> str | None:
@@ -268,7 +291,7 @@ class Client:
         cached = self._cache_get(prompt, think)
         if cached is not None:
             return cached
-        est = len(prompt) / 3.0 + max_tokens
+        est = len(prompt) / 3.0 + max_tokens * (EXPECTED_SHARE if think else 1.0)
         failures = 0
         throttled = 0
         while True:
@@ -283,8 +306,13 @@ class Client:
                 text, used = self._parse_body(body)
                 with self._lock:
                     self.usage_tokens += used
-                self._update_limits(headers, est, used)
-                self._cache_put(prompt, text, think)
+                log(f"mellum req think={int(think)} max_tokens={max_tokens} prompt_chars={len(prompt)} "
+                    f"used={used} {self._body_stats(body)} empty={int(not text)}", "debug")
+                try:
+                    self._update_limits(headers, est, used)
+                    self._cache_put(prompt, text, think)
+                except Exception as exc:  # noqa: BLE001  bookkeeping must never cost a received answer
+                    log(f"mellum bookkeeping failed: {type(exc).__name__}", "warn")
                 return text
             self._update_limits(headers, est, None)
             if status == 429:
@@ -501,6 +529,7 @@ def _build_prompt(items: list[_Item], files: dict[str, FileInfo], profile: RepoP
 # --------------------------------------------------------------------------------------------- answer parser
 
 _VERDICT = re.compile(r"^\s*[\[(]?(\d+)[\])]?\s*[:\-.)]\s*\**\s*(SECRET|SAFE)\b", re.I)
+_VERDICT_WORD = re.compile(r"\b(SECRET|SAFE)\b")     # upper case only: "not a secret" is prose
 _PLUS = re.compile(r"^\s*\+\s*(?:L\.?|Z\.?|line\s*)?(\d+)\s*[:\-]\s*(.+?)\s*$", re.I)
 
 
@@ -513,7 +542,10 @@ def parse_answer(text: str, n_items: int) -> tuple[dict[int, str], list[tuple[in
         if m:
             k = int(m.group(1))
             if 1 <= k <= n_items:
-                seen.setdefault(k, set()).add(m.group(2).upper())
+                got = seen.setdefault(k, set())
+                got.add(m.group(2).upper())
+                # "1: SAFE or SECRET", "1: SAFE (SECRET if real)": both words on one line are no clear verdict
+                got.update(w.upper() for w in _VERDICT_WORD.findall(raw[m.end():]))
             continue
         m = _PLUS.match(raw)
         if m:
@@ -573,8 +605,17 @@ def _make_batches(items: list[_Item], max_requests: int | None = None, mode: str
     return [(b, True) for b in _chunks(head, BATCH_MAX)] + [(b, False) for b in _chunks(tail, NOTHINK_BATCH)]
 
 
+# Answer limit of a thinking request. An answer that is cut off is worth nothing and was paid in full, and only
+# generated tokens cost anything, so the limit sits well above the measured need (~700 tokens per hard value;
+# 300 per value cut half of the real batches and tripled the bill). It only bounds a thinking loop.
+MT_ITEM, MT_BASE = 1100, 2500      # per judged value and per request (env: GATEWAY_MT_ITEM / GATEWAY_MT_BASE)
+EXPECTED_SHARE = 0.65              # share of the limit a thinking request is expected to use (rate limiter)
+
+
 def _max_tokens(n: int, think: bool = True) -> int:
-    return 300 * n + 900 if think else 12 * n + 100
+    if not think:
+        return 12 * n + 100
+    return int(env_float("GATEWAY_MT_ITEM", MT_ITEM)) * n + int(env_float("GATEWAY_MT_BASE", MT_BASE))
 
 
 # --------------------------------------------------------------------------------------------- judge
@@ -598,7 +639,9 @@ def judge(client: Client, clusters: list[Cluster], cands: list[Candidate], files
                 items.append(_Item(cl, reps))
         mode = (env("GATEWAY_THINK") or "auto").lower()
         left = max(0.0, client.deadline.mellum_end - client._clock())
-        max_requests = max(1, int(left / 60.0 * REQUESTS_PER_MIN))
+        # two limits: the token rate (REQUESTS_PER_MIN) and what the parallel slots can finish in the time left
+        max_requests = max(1, int(min(left / 60.0 * REQUESTS_PER_MIN,
+                                      left / THINK_REQUEST_S * client.max_parallel)))
         batches = _make_batches(items, max_requests, mode if mode in ("auto", "on", "off") else "auto")
         asked = sum(len(b) for b, _ in batches)
         log(f"mellum judge items={len(items)} batches={len(batches)} thinking={sum(1 for _, t in batches if t)} "
@@ -608,6 +651,9 @@ def judge(client: Client, clusters: list[Cluster], cands: list[Candidate], files
         def run(job: tuple[list[_Item], bool]) -> tuple[dict[str, str], list[tuple[str, int, str]]]:
             return _run_batch(client, job[0], files, profile, think=job[1])
 
+        # the short requests without thinking go first: queued behind the thinking ones they would be the
+        # first to find the time used up (verdicts are keyed by cluster, so the order of the results is free)
+        batches.sort(key=lambda b: b[1])
         with ThreadPoolExecutor(max_workers=client.max_parallel) as pool:
             futures = [pool.submit(run, b) for b in batches]
             for fut in futures:
@@ -641,10 +687,10 @@ def _run_batch(client: Client, batch: list[_Item], files: dict[str, FileInfo], p
     if text is None and not think and not client.nothink_ok:     # the switch was rejected: ask the normal way
         return _run_batch(client, batch, files, profile, depth, True)
     if text == "":
-        # The thinking used up max_tokens without an answer. On the live model this is a loop over one item, and
-        # asking again with more tokens only burns them (one such batch cost 57k tokens). So: halve the batch
-        # at most twice, and judge whatever still loops without thinking.
-        if think and len(batch) > 1 and depth < 2:
+        # The thinking used up a generous max_tokens without an answer: a loop over one item. Asking again with
+        # more tokens only burns them (one such batch cost 57k tokens). So: halve the batch once, and judge
+        # whatever still loops without thinking.
+        if think and len(batch) > 1 and depth < 1:
             half = len(batch) // 2
             v1, e1 = _run_batch(client, batch[:half], files, profile, depth + 1, think)
             v2, e2 = _run_batch(client, batch[half:], files, profile, depth + 1, think)

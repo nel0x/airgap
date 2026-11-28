@@ -8,11 +8,13 @@ the caller runs its local fallback scanner on the others.
 """
 from __future__ import annotations
 
+import time
+
 from collections import defaultdict
 from dataclasses import dataclass, field
 
 from .model import FileInfo, MaskSpan, RepoProfile
-from .util import Deadline, log
+from .util import Deadline, env, log
 
 STRONG_KINDS = ("token", "private_key", "url_cred", "credential")
 
@@ -116,6 +118,24 @@ def _classify(rules, cands, by_rel, prof, unfinished: set, stages: list) -> list
     return kept
 
 
+AUDIT_S_PER_VALUE = 0.0008     # measured upper range of surrogate assignment + audit per masked value
+AUDIT_DEFAULT_S = 25.0         # what the fixed reserve between finalisation and the hard deadline covers
+
+
+def _reserve_audit_time(deadline: Deadline, n_values: int) -> None:
+    """A repo with tens of thousands of values to mask needs more than the fixed 30 s for surrogates and
+    audit: finalisation (and with it the last Mellum2 request) moves forward so that the output is written
+    in time. A repo that misses the time limit loses every secret; a shorter Mellum2 phase only masks more."""
+    need = n_values * AUDIT_S_PER_VALUE
+    if need <= AUDIT_DEFAULT_S:
+        return
+    fin = max(time.monotonic() + 5.0, deadline.hard - need - 5.0)
+    if fin < deadline.finalize_at:
+        deadline.finalize_at = fin
+        deadline.mellum_end = min(deadline.mellum_end, fin - 20.0)
+        log(f"large repo: values={n_values}, finalisation moved to T0+{fin - deadline.t0:.0f}s", "warn")
+
+
 def detect(files: list[FileInfo], deadline: Deadline, judge=None, progress: dict | None = None) -> DetectResult:
     """Never raises. ``progress`` (optional) receives ``cands`` and ``by_rel`` once classification is done,
     so a caller whose deadline expires can still mask the classified candidates fail-closed."""
@@ -134,7 +154,10 @@ def detect(files: list[FileInfo], deadline: Deadline, judge=None, progress: dict
         if judge is None:
             from . import mellum
             client = _safe("mellum client", mellum.Client, deadline)
-            if client is not None and client.enabled:
+            # The Mellum profile call is off by default: measured with the label oracle on a dev sample, its
+            # "fictional people" marked real persons as fictional (name and address then stayed unmasked) and
+            # its other fields changed nothing or cost decoys. The rule-based profile is used alone.
+            if client is not None and client.enabled and env("GATEWAY_PROFILE_LLM", "0") == "1":
                 policy = _safe("policy text", profile_mod.policy_text, files, default="") or ""
                 data = _safe("profile call", mellum.extract_profile, client, policy) if policy.strip() else None
                 if data:
@@ -154,6 +177,7 @@ def detect(files: list[FileInfo], deadline: Deadline, judge=None, progress: dict
         if progress is not None:
             progress["by_rel"] = by_rel
             progress["cands"] = cands
+        _reserve_audit_time(deadline, len({c.value for c in cands if c.tier in ("S", "H")}))
 
         hard = [c for c in cands if c.tier == "H"]
         clusters = _safe("cluster", cluster_mod.build, hard, by_rel, default=None)

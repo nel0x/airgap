@@ -333,7 +333,7 @@ RE_CURSOR = re.compile(r"(?:[A-Za-z_]+:\d+:){1,}[A-Za-z_]+:\d+\Z|.*\b(?:offset|c
 RE_HEADER_VALUE = re.compile(r"(?:no-cache|no-store|must-revalidate|private|public|max-age=\d+|gzip|deflate|br"
                              r"|identity|keep-alive|close|chunked|upgrade|websocket|bytes|none|nosniff|"
                              r"[a-z]{2}(?:-[A-Z]{2})?(?:,[a-z]{2}(?:-[A-Z]{2})?(?:;q=[\d.]+)?)+|"
-                             r"[\w.-]+/[\w.-]+(?:\s*\([^)]*\))?)(?:[,;]\s*\S+)*\Z", re.I)
+                             r"[\w.-]+/[\w.-]+(?:\s*\([^)]*\))?)(?:[,;]\s*[^\s,;]+)*\Z", re.I)
 HEADER_NAMES = frozenset("""
 accept accept-encoding accept-language accept-charset user-agent content-type content-length
 content-encoding content-language content-disposition cache-control connection host referer referrer
@@ -882,6 +882,8 @@ def classify_decoded(d: str) -> str:
         return ""
     if len(s) > 4096:
         s = s[:4096]
+    if "-----BEGIN" in s[:200] and "PRIVATE KEY-----" in s[:200]:
+        return "private_key"           # a whole PEM key stored encoded (kubeconfig client-key-data, tls.key)
     if s.startswith("{") and ('"alg"' in s or '"typ"' in s or "'alg'" in s):
         return "json_header"
     if s[:1] in "{[" and s[-1:] in "}]":
@@ -912,7 +914,7 @@ def classify_decoded(d: str) -> str:
         return "token"
     if is_path(s):
         return "path"
-    if RE_HEADER_VALUE.match(s) and len(s) <= 120:
+    if len(s) <= 120 and RE_HEADER_VALUE.match(s):
         return "header"
     if " " in s:
         share, lw, runs = dictionary_share(s)

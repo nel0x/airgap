@@ -34,6 +34,8 @@ LABEL = LO + DG
 MAX_TRIES = 32
 MIN_FPS_LEN = 6        # shorter values get a tag-style surrogate (see _draw)
 CHECK_ALL_BELOW = 10           # surrogates with fewer random chars are always checked one by one
+NEIGHBOUR_WORK = 5_000_000     # neighbour comparisons one factory may spend (about 8 s); see Factory._neighbours
+NEIGHBOUR_RESERVE_S = 45.0     # with less time left than this, only short neighbours are checked
 
 TAG_TYPES = {"credential": "PW", "token": "TOK", "private_key": "KEY", "url_cred": "URL", "ip": "IP",
              "cidr": "NET", "host": "HOST", "email": "MAIL", "phone": "TEL", "iban": "IBAN",
@@ -141,6 +143,9 @@ class Factory:
         self.by_surr: dict[str, str] = {}
         self.info: dict[str, _Info] = {}
         self._file_forms: dict[str, set[str]] = {}
+        self._nb_cache: dict[tuple, list[str]] = {}
+        self._nb_work = NEIGHBOUR_WORK
+        self.deadline = None             # set by the audit: draws get cheaper when time runs short
         self._zones: dict[str, str] = {}
         self._tag_n = 0
         self._ip4_i = 0
@@ -157,6 +162,7 @@ class Factory:
                 forms.add(sp.value)
                 if sp.decoded:
                     forms.add(sp.decoded)
+        self._nb_cache.clear()
         new = []
         for value in sorted(groups):
             self._merge_info(value, groups[value])
@@ -240,14 +246,32 @@ class Factory:
     # ------------------------------------------------------------------ validation
 
     def _neighbours(self, info: _Info, value: str, max_len: int) -> list[str]:
-        out = set()
-        for rel in info.files:
-            for f in self._file_forms.get(rel, ()):
-                if f != value and len(f) <= max_len:
-                    out.add(f)
-                    if len(out) >= 3000:
-                        return list(out)
-        return list(out)
+        """Other masked forms of the value's files that a surrogate of it has to be checked against.
+
+        The list is cached per (files, length limit) for one ``assign`` call, and the whole factory has a work
+        budget: a data file with tens of thousands of values would otherwise cost values x 3000 window scans.
+        Past the budget (or late in the run) only the short forms are checked, which the scorer matches exactly."""
+        late = self.deadline is not None and self.deadline.left() < NEIGHBOUR_RESERVE_S
+        if late or self._nb_work <= 0:
+            max_len = min(max_len, 7)
+        key = (tuple(sorted(info.files)), max_len)
+        got = self._nb_cache.get(key)
+        if got is None:
+            out = set()
+            cap = 3000
+            for rel in key[0]:
+                for f in self._file_forms.get(rel, ()):
+                    if len(f) <= max_len:
+                        out.add(f)
+                        if len(out) >= cap:
+                            break
+                if len(out) >= cap:
+                    break
+            got = self._nb_cache[key] = sorted(out)
+        if self._nb_work <= 0:
+            return got[:500]
+        self._nb_work -= len(got)
+        return got
 
     def _ok_local(self, value: str, info: _Info, d: _Draw) -> bool:
         s = d.text
@@ -262,6 +286,8 @@ class Factory:
         full = d.typed or d.fixed_run >= 8 or d.n_random < CHECK_ALL_BELOW
         limit = int(len(s) / 0.6) + 2 if full else 7
         for f in self._neighbours(info, value, limit):
+            if f == value:
+                continue
             if (f in s) if len(f) < 8 else shares_window(f, s):
                 return False
         return True

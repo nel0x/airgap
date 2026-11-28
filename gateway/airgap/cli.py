@@ -104,7 +104,8 @@ def _detect(files, deadline: Deadline, judge) -> _Result:
 
     t = threading.Thread(target=work, name="airgap-detect", daemon=True)
     t.start()
-    t.join(timeout=max(0.0, deadline.finalize_at - time.monotonic()))
+    while t.is_alive() and time.monotonic() < deadline.finalize_at:     # the pipeline may move finalize_at forward
+        t.join(timeout=min(0.5, max(0.0, deadline.finalize_at - time.monotonic())))
     if t.is_alive():
         partial = []
         if progress.get("cands") is not None:
@@ -144,10 +145,12 @@ _FB_PREFIX = re.compile(
     r"|shp(?:at|ss|ca|pa)_[0-9a-fA-F]{32}"
     r"|eyJ[0-9A-Za-z_-]{8,}\.eyJ[0-9A-Za-z_-]{8,}\.[0-9A-Za-z_-]{8,}"
     r")(?![0-9A-Za-z])")
-_FB_KEY = (r"[A-Za-z0-9_.-]*(?:passw(?:or)?d|passwd|pwd|secret|token|api[_-]?key|apikey|access[_-]?key"
-           r"|private[_-]?key|credential|auth[_-]?key)[A-Za-z0-9_.-]*")
+# the name around the keyword is bounded and may only start at a name boundary: an unbounded class that also
+# matches "." and "-" made the search quadratic on long runs (base64url blobs, dotted lists)
+_FB_KEY = (r"[A-Za-z0-9_.-]{0,48}(?:passw(?:or)?d|passwd|pwd|secret|token|api[_-]?key|apikey|access[_-]?key"
+           r"|private[_-]?key|credential|auth[_-]?key)[A-Za-z0-9_.-]{0,48}")
 _FB_ASSIGN = re.compile(
-    r"(?i)(?<![A-Za-z0-9_])[\"']?" + _FB_KEY + r"[\"']?[ \t]*(?::=|=>|[:=])[ \t]*"
+    r"(?i)(?<![A-Za-z0-9_.-])[\"']?" + _FB_KEY + r"[\"']?[ \t]*(?::=|=>|[:=])[ \t]*"
     r"(?:\"(?P<dq>(?:[^\"\\\r\n]|\\.){4,})\"|'(?P<sq>(?:[^'\\\r\n]|\\.){4,})'|(?P<bare>[^\s\"'`,;#]{6,}))")
 _FB_URL = re.compile(r"(?i)\b[a-z][a-z0-9+.-]{1,20}://[^\s/:@'\"]{1,64}:(?P<pw>[^\s/@'\"]{3,128})@")
 _FB_AUTH = re.compile(r"(?i)\b(?:bearer|basic)[ \t]+(?P<v>[A-Za-z0-9._~+/=-]{16,})")
@@ -252,7 +255,7 @@ def _fallback_scan(files, cap_s: float):
 
 def _fallback_cap(deadline: Deadline) -> float:
     """Own small time cap, inside the reserve between finalisation (T0+250) and the audit's repair margin."""
-    return min(env_float("GATEWAY_FALLBACK_S", 8.0), max(1.0, deadline.left() - 22.0))
+    return min(env_float("GATEWAY_FALLBACK_S", 8.0), max(1.0, deadline.left() - 26.0))
 
 
 # --------------------------------------------------------------------------------------- output

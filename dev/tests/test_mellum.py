@@ -170,7 +170,7 @@ def test_happy_path(env, server):
     assert r.verdicts == {"k0": "SECRET", "k1": "SAFE"}
     assert r.usage_tokens == 321
     body = m.calls[0]
-    assert body["temperature"] == 0 and body["max_tokens"] == 350 * 2 + 800
+    assert body["temperature"] == 0 and body["max_tokens"] == mellum.MT_ITEM * 2 + mellum.MT_BASE
     assert body["model"] == mellum.DEFAULT_MODEL
     assert m.auth[0] == "Bearer " + FAKE_KEY
     prompt = body["messages"][0]["content"]
@@ -262,7 +262,7 @@ def test_empty_answer_single_item_is_judged_without_thinking(env, server):
     fi = repo()
     _, r = judge(c, fi, [4])
     assert r.verdicts == {"k0": "SECRET"}
-    assert [x["max_tokens"] for x in m.calls] == [1200, 112]        # no second try with more thinking tokens
+    assert [x["max_tokens"] for x in m.calls] == [mellum.MT_ITEM + mellum.MT_BASE, 112]   # no second try with more thinking tokens
     assert "chat_template_kwargs" not in m.calls[0] and m.calls[1]["chat_template_kwargs"] == {"enable_thinking": False}
 
 
@@ -436,8 +436,10 @@ def test_small_files_are_packed(env, server):
             cands.append(b)
             clusters.append(a)
     r = mellum.judge(c, clusters, cands, files, RepoProfile())
-    assert len(r.verdicts) == 10 and len(m.calls) == 1
-    assert "FILE d/f0.py" in m.calls[0]["messages"][0]["content"] and "FILE d/f4.py" in m.calls[0]["messages"][0]["content"]
+    assert len(r.verdicts) == 10 and len(m.calls) == 2          # 10 values: two balanced requests
+    prompts = sorted(x["messages"][0]["content"] for x in m.calls)
+    assert all(p.count("\nFILE ") + p.startswith("FILE ") >= 2 for p in prompts)      # several files per request
+    assert any("FILE d/f0.py" in p for p in prompts) and any("FILE d/f4.py" in p for p in prompts)
 
 
 def test_long_line_is_cut_around_candidate(env, server):
@@ -510,7 +512,7 @@ def _items(n):
 
 def test_batches_all_thinking_when_budget_allows():
     b = mellum._make_batches(_items(40), max_requests=5)
-    assert [len(x) for x, _ in b] == [14, 13, 13] and all(t for _, t in b)
+    assert [len(x) for x, _ in b] == [8] * 5 and all(t for _, t in b)
 
 
 def test_batches_overflow_goes_without_thinking():
@@ -549,7 +551,7 @@ def test_rejected_no_thinking_switch_falls_back_to_thinking(env, server, monkeyp
     c = make_client()
     _, r = judge(c, repo(), [3])
     assert r.verdicts == {"k0": "SAFE"} and c.nothink_ok is False
-    assert "chat_template_kwargs" not in m.calls[1] and m.calls[1]["max_tokens"] == 300 + 900
+    assert "chat_template_kwargs" not in m.calls[1] and m.calls[1]["max_tokens"] == mellum.MT_ITEM + mellum.MT_BASE
 
 
 def test_scoped_ratelimit_headers_are_read(env, server):
@@ -575,8 +577,8 @@ def test_runaway_thinking_is_bounded(env, server):
     m = holder["m"] = server([script])
     env(m)
     c = make_client()
-    _, r = judge(c, repo(), list(range(2, 14)))             # 12 items: 1 + 2 + 4 thinking requests, then 4 without
-    assert len(r.verdicts) == 12 and len(m.calls) == 11
+    _, r = judge(c, repo(), list(range(2, 14)))             # 12 items: 2 + 4 thinking requests, then 4 without
+    assert len(r.verdicts) == 12 and len(m.calls) == 10
     assert sum("chat_template_kwargs" in x for x in m.calls) == 4
 
 

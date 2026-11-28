@@ -103,6 +103,97 @@ def _line_comment(out: list, text: str, s: int, e: int, marker: str) -> None:
 # ---------------------------------------------------------------------------------------------
 # identifier look-back
 # ---------------------------------------------------------------------------------------------
+_CMP_OPS = ("==", "!=", "===", "!==")
+
+
+def _compared_name(text: str, i: int, lim: int) -> str:
+    """``left == "lit"`` / ``left != "lit"`` (``i`` = last char of the operator): the name of the compared operand
+    (the caller keeps it only when it is a credential name: a password compared against a literal is that password),
+    i.e. the last component of a member chain (``cfg.Password``), the quoted key of a subscript (``h["X-Token"]``)
+    or the single name inside a conversion call (``string(pass)``); '' for anything else."""
+    j = i
+    while j >= lim and text[j] in "=!":
+        j -= 1
+    if text[j + 1:i + 1] not in _CMP_OPS:
+        return ""
+    while j >= lim and text[j] in " \t":
+        j -= 1
+    if j < lim:
+        return ""
+    c = text[j]
+    if c == "]":
+        k = text.rfind("[", lim, j)
+        if k < 0:
+            return ""
+        inner = text[k + 1:j].strip()
+        if len(inner) >= 3 and inner[0] in "\"'" and inner[-1] == inner[0] and len(inner) <= 82 \
+                and "\n" not in inner and "\r" not in inner:
+            return inner[1:-1]
+        return ""
+    if c == ")":
+        k = text.rfind("(", lim, j)
+        if k < 0 or not _IDENT_CHAIN_RX.fullmatch(text, k + 1, j):
+            return ""
+        j -= 1
+    e = j
+    while j >= lim and (text[j].isalnum() or text[j] in "_$"):
+        j -= 1
+    name = text[j + 1:e + 1].lstrip("$")
+    if not name or name[0].isdigit() or (j >= lim and text[j] in "\"'`"):
+        return ""
+    return name
+
+
+_IDENT_CHAIN_RX = re.compile(r"[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*")
+# value wrappers: a type constructor (``SecretStr("v")``, ``types.StringValue("v")``) or a byte / encoding
+# conversion; lookups that take a *name* (getenv, get, getattr, require, ...) start lower-case and are not here
+_WRAP_FUNCS = frozenset({"byte", "bytes", "str", "string", "b64encode", "b64decode", "urlsafe_b64encode",
+                         "urlsafe_b64decode", "frombytes"})
+# PascalCase functions and methods (Go, C#) that look something up or build something from a name / pattern
+_WRAP_VERBS = re.compile(r"(?:Get|Must|Select|Create|Find|Load|Read|Parse|Lookup|Compile|Enumerate|Fetch|Resolve|Query|"
+                         r"Open|Canonical|Format|Split|Join|Match|Quote|Escape|Replace|Translate|Has|Is|Contains|"
+                         r"Remove|Delete|Register|Resource|Env)(?![a-z])")
+_WRAP_DENY = frozenset({"path", "url", "uri", "file", "regex", "regexp", "pattern", "symbol", "error", "exception",
+                        "date", "datetime", "decimal", "uuid", "guid", "version", "duration", "color", "image"})
+_CALLEE = re.compile(r"(?:\[\])?[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*$")
+_NEW_KW = re.compile(r"(?<![\w$])(?:new|await)[ \t]+$")
+
+
+def _wrapped_name(text: str, ls: int, after: int, lo: int, hyphen: bool, go: bool) -> str:
+    """``name = Wrapper("lit")`` / ``name: types.StringValue("lit")``: the literal is the only argument of a value
+    wrapper whose result is assigned to a credential ``name``; returns that name ('' otherwise). ``after`` = end of
+    the literal's closing quote."""
+    i = ls - 1
+    while i >= lo and text[i] in " \t":
+        i -= 1
+    if i < lo or text[i] != "(":
+        return ""
+    k, n = after, len(text)
+    while k < n and text[k] in " \t":
+        k += 1
+    if k >= n or text[k] != ")":
+        return ""
+    m = _CALLEE.search(text, max(lo, i - 120), i)
+    if m is None:
+        return ""
+    last = m.group().rsplit(".", 1)[-1].lstrip("[]")
+    if not last or last.lower() in _WRAP_DENY or last.lower().endswith(("error", "exception")):
+        return ""
+    if not (last[0].isupper() or last in _WRAP_FUNCS) or _WRAP_VERBS.match(last):
+        return ""
+    st = m.start()
+    nk = _NEW_KW.search(text, max(lo, st - 12), st)
+    if nk is not None:
+        st = nk.start()
+    name = ident_before(text, st, lo, hyphen, go)
+    if not name or not _cred_name(name):
+        return ""          # only a credential name is worth the hop: wrapped neutral values stay anonymous
+    return name
+
+
+def _cred_name(name: str) -> bool:
+    from .candidates.cred import credential_stem      # lazy: lexers stay importable on their own
+    return credential_stem(name) > 0
 def ident_before(text: str, p: int, lo: int, hyphen: bool = False, go: bool = False) -> str:
     """Name that the literal starting at ``p`` is assigned / passed to ('' when there is none)."""
     lim = max(lo, p - 500)
@@ -114,6 +205,9 @@ def ident_before(text: str, p: int, lo: int, hyphen: bool = False, go: bool = Fa
     c = text[i]
     assign = False
     if c == "=":
+        if i > lim and text[i - 1] in "=!":
+            name = _compared_name(text, i, lim)
+            return name if name and _cred_name(name) else ""
         if i > lim and text[i - 1] in "=!<>":
             return ""
         assign = True
@@ -338,7 +432,10 @@ class _Scanner:
 
     def lit(self, ls: int, cs: int, ce: int, quote: str, raw: bool, group: str = "") -> None:
         if ce > cs:
-            _emit_lit(self.out, self.text, cs, ce, self.ident(ls), quote, raw, pairs=True, group=group)
+            ident = self.ident(ls)
+            if not ident and quote and self.text.startswith(quote, ce):
+                ident = _wrapped_name(self.text, ls, ce + len(quote), self.lo, self.cfg.hyphen, self.cfg.go)
+            _emit_lit(self.out, self.text, cs, ce, ident, quote, raw, pairs=True, group=group)
 
     # ---- main loop
     def run(self, i: int, hi: int, until_brace: bool = False) -> int:
@@ -2262,6 +2359,9 @@ def lex_hcl(fi: FileInfo) -> list[Token]:
 # ---------------------------------------------------------------------------------------------
 # dispatch
 # ---------------------------------------------------------------------------------------------
+_HTTP_REQ = re.compile(r"(?m)^[ \t]*(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS|CONNECT|TRACE)[ \t]+(?P<u>[^\s#]{4,})")
+
+
 def _generic_all(fi: FileInfo) -> list[Token]:
     out: list[Token] = []
     lex_generic(fi.text, 0, len(fi.text), out)
@@ -2299,7 +2399,10 @@ def _dispatch(fi: FileInfo) -> list[Token]:
     if fmt == "hcl":
         return lex_hcl(fi)
     if fmt == "http":
-        return _generic_all(fi)
+        out = _generic_all(fi)
+        for m in _HTTP_REQ.finditer(text):      # the request target is a value (url) like a Host header
+            out.append(Token(m.start("u"), m.end("u"), "config_value", "url", "", "", False))
+        return out
     if prose_like(fi.rel):
         out = []
         lex_prose(text, out, markdown=False)
@@ -2322,8 +2425,6 @@ _EMB_ESC = re.compile(r"""(?<![\w$@.\-])(?:\\(?P<q>["'])(?P<qk>""" + _EMB_KEY + 
                       + r"""))[ \t]*(?::|=(?!=))[ \t]*\\(?P<vq>["'])""")
 _EMB_MAX = 512
 _EMB_TEXT_ROLES = ("comment", "prose")
-import os as _os  # TEMP measurement toggle
-_EMB_MODES = _os.environ.get("AGD_EMB", "tep")
 
 
 def _emb_scan(text: str, s: int, e: int, esc: bool, own_q: str, out: list, seen: set) -> None:
@@ -2346,7 +2447,7 @@ def _emb_scan(text: str, s: int, e: int, esc: bool, own_q: str, out: list, seen:
         if ve <= vs:
             continue
         val = text[vs:ve]
-        if "\\" in val or any(ch in val for ch in " \t\r\n") or (not esc and vq in val):
+        if len(val) < 3 or "\\" in val or any(ch in val for ch in " \t\r\n") or (not esc and vq in val):
             continue
         if not esc and ve + 1 < e and (text[ve + 1].isalnum() or text[ve + 1] == "_"):
             continue                     # 'abc'def: an apostrophe, not a closing quote
@@ -2367,17 +2468,17 @@ def _embedded(out: list[Token], text: str) -> list[Token]:
         if e - s < 6:
             continue
         role = t.role
-        if role in _EMB_TEXT_ROLES and "t" in _EMB_MODES:
+        if role in _EMB_TEXT_ROLES:
             if find('"', s, e) < 0 and find("'", s, e) < 0:
                 continue
             _emb_scan(text, s, e, False, "", extra, seen)
             if find('\\"', s, e) >= 0 or find("\\'", s, e) >= 0:
                 _emb_scan(text, s, e, True, "", extra, seen)
         elif role == "string_literal":
-            q = t.quote[:1]
-            if "e" in _EMB_MODES and not t.raw and (find('\\"', s, e) >= 0 or find("\\'", s, e) >= 0):
+            q = t.quote if len(t.quote) == 1 else ""      # triple-quoted text may hold both quotes
+            if not t.raw and (find('\\"', s, e) >= 0 or find("\\'", s, e) >= 0):
                 _emb_scan(text, s, e, True, q, extra, seen)
-            if "p" in _EMB_MODES and (find('"', s, e) >= 0 or find("'", s, e) >= 0):
+            if find('"', s, e) >= 0 or find("'", s, e) >= 0:
                 _emb_scan(text, s, e, False, q, extra, seen)
     if extra:
         out.extend(extra)

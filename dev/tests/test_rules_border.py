@@ -48,12 +48,22 @@ def test_public_exception_in_internal_zone_is_safe():
     assert c.verdict == "SAFE" and c.tier == "N"
 
 
-def test_campaign_name_under_credential_keyword_is_grey_and_safe_with_verdict():
+def test_plain_words_under_credential_keyword_are_kept_by_rule():
+    """Plain dictionary words under a credential name (no digits, no symbols beyond the joiner): about 3 % of
+    this class are labelled secrets on the tuning folds and on the holdout, so the rules keep it instead of
+    asking (a model that is right 4 times in 5 would mask a fifth of it)."""
     fi = make_file("promo.py", 'password = "spring-sale"\n')
     c = cand(fi, "spring-sale", kind="credential", gens=("G1", "G3"), ident="password")
     classify([c], [fi])
-    assert c.tier == "H"                              # not masked by rule, asked instead
-    assert masked_values([c], [fi], verdicts={"spring-sale": "SAFE"}) == set()
+    assert c.tier == "N" and any(r == "cal:dictionary_phrase_under_credential" for r, _ in c.evidence), c.evidence
+    assert masked_values([c], [fi]) == set()
+
+
+def test_password_shaped_value_under_credential_keyword_is_not_kept_by_that_rule():
+    fi = make_file("promo.py", 'password = "Spring&2031"\n')
+    c = cand(fi, "Spring&2031", kind="credential", gens=("G1", "G3"), ident="password")
+    classify([c], [fi])
+    assert c.tier in ("S", "H") and not any(r == "cal:dictionary_phrase_under_credential" for r, _ in c.evidence)
 
 
 def test_split_base64_token_masks_every_part():
