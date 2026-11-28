@@ -6,10 +6,11 @@ Kinds: email, phone, iban, address, person (payment cards use kind "generic": KI
 from __future__ import annotations
 
 import re
+import unicodedata
 
 from .. import data
 from ..model import Candidate, FileInfo, Token
-from .net import PSEUDO_TLDS, make_candidate
+from .net import PSEUDO_TLDS, _shell_gaps, make_candidate
 
 # ---------------------------------------------------------------------------------------------- e-mail
 
@@ -186,8 +187,8 @@ _STREET_TYPES = data.load("street_types")
 _ATTACHED = ("straße", "strasse", "str.", "weg", "allee", "platz", "gasse", "ring", "damm", "ufer", "hof", "steig",
              "pfad", "chaussee", "markt", "berg", "graben", "promenade", "zeile", "stieg", "anger", "bogen",
              "straat", "laan", "gracht", "vej", "gade", "gatan", "gata", "vägen", "veien", "katu", "ulica", "str")
-_UP = "A-ZÄÖÜÀ-ÖØ-Þ"
-_LO = "a-zäöüßà-öø-ÿ"
+_UP = "A-ZÄÖÜÀ-ÖØ-ÞĀ-ſ"
+_LO = "a-zäöüßà-öø-ÿĀ-ſ\u0300-\u036f"
 _WCH = rf"[{_UP}{_LO}'’.\-]"
 _NUM = r"\d{1,4}[ ]?[A-Za-z]?(?:[\-/]\d{1,4}[A-Za-z]?)?"
 _ZIPCITY = (rf"(?P<zip>\d{{4,5}}|\d{{4}}[ ]?[A-Z]{{2}}|[A-Z]{{1,2}}\d[A-Z\d]?[ ]?\d[A-Z]{{2}})[ ]+"
@@ -267,7 +268,7 @@ def _name_words_ok(words: list[str]) -> bool:
 def _person_prose(text: str, out: dict) -> None:
     for m in _NAME_RUN.finditer(text):
         first, second, third = m.group(1), m.group(2), m.group(3)
-        if first.lower() not in _FIRST:
+        if not _in(_FIRST, first):
             continue
         words = [first, second] + ([third] if third else [])
         lo2 = second.lower()
@@ -284,20 +285,100 @@ def _person_prose(text: str, out: dict) -> None:
             continue
         out[(m.start(), end if end else m.end())] = "person"
     for m in _LAST_FIRST.finditer(text):
-        if m.group(1).lower() in _LAST and m.group(2).lower() in _FIRST:
+        if _in(_LAST, m.group(1)) and _in(_FIRST, m.group(2)):
             out[(m.start(), m.end())] = "person"
     for m in _TITLE.finditer(text):
         w = m.group(2)
-        if w.lower() in _LAST or w.lower() in _FIRST:
+        if _in(_LAST, w) or _in(_FIRST, w):
             out[(m.start(1), m.end(1))] = "person"
     for m in _INITIAL.finditer(text):
-        if m.group(1).lower() in _LAST:
+        if _in(_LAST, m.group(1)):
             out[(m.start(), m.end())] = "person"
 
 
-_STRUCT_NAME = re.compile(
-    rf"^[ ]*(?P<n>(?:Dr\.?[ ]+|Prof\.?[ ]+)?{_CAPW}(?:[ ]+[{_UP}]\.)?(?:[ ]+{_PART}){{0,2}}(?:[ ]+{_CAPW}){{0,3}})")
-_STRUCT_NAME_SINGLE = re.compile(rf"^[ ]*(?P<n>{_CAPW})[ ]*$")
+_TITLE_WORD = re.compile(r"(?:Dr|Prof)\.?[ ]+")
+_PARTS = frozenset(_PART[3:-1].split("|"))
+
+
+def _cap_word(seg: str, i: int, n: int) -> int:
+    """End of a capitalised name word starting at ``i`` (letters and combining marks of any script, hyphens and
+    apostrophes between letters), or -1. A capital in the middle of a word (PostgreSQL) is not a name."""
+    cat = unicodedata.category
+    if i >= n or cat(seg[i]) not in ("Lu", "Lt"):
+        return -1
+    j = i + 1
+    low = 0
+    after_sep = False
+    while j < n:
+        ch = seg[j]
+        c = cat(ch)
+        if c[0] == "M":
+            j += 1
+        elif c in ("Ll", "Lo", "Lm"):
+            low += 1
+            after_sep = False
+            j += 1
+        elif c in ("Lu", "Lt"):
+            if not after_sep:
+                return -1
+            after_sep = False
+            j += 1
+        elif ch in "'’-" and not after_sep and j + 1 < n and cat(seg[j + 1])[0] in "LM":
+            after_sep = True
+            j += 1
+        else:
+            break
+    return j if low >= 1 and not after_sep else -1
+
+
+def _struct_name(seg: str) -> tuple[int, int] | None:
+    """(start, end) of a person name at the start of ``seg`` after optional spaces: [Dr. | Prof.] Word [X.]
+    [particles] up to three more words. Offsets are those of ``seg``."""
+    n = len(seg)
+    i = 0
+    while i < n and seg[i] == " ":
+        i += 1
+    start = i
+    tm = _TITLE_WORD.match(seg, i)
+    if tm is not None:
+        i = tm.end()
+    end = _cap_word(seg, i, n)
+    if end < 0:
+        return None
+    last = end
+    if (m := re.compile(r"[ ]+[^\W\d_a-z]\.").match(seg, last)) is not None and seg[m.end() - 2].isupper():
+        last = m.end()
+    for _ in range(3):
+        p = last
+        parts = 0
+        while parts < 2:
+            pm = re.compile(r"[ ]+([a-z]+)(?=[ ])").match(seg, p)
+            if pm is None or pm.group(1) not in _PARTS:
+                break
+            p = pm.end()
+            parts += 1
+        sp = p
+        while sp < n and seg[sp] == " ":
+            sp += 1
+        if sp == p:
+            break
+        e = _cap_word(seg, sp, n)
+        if e < 0:
+            break
+        last = e
+    return start, last
+
+
+def _fold(word: str) -> tuple[str, str]:
+    """Lower-case NFC form and the accent-free form of a name word (for the first/last name lists)."""
+    nfc = unicodedata.normalize("NFC", word).lower()
+    plain = "".join(c for c in unicodedata.normalize("NFD", nfc) if not unicodedata.combining(c))
+    return nfc, plain
+
+
+def _in(words_set, word: str) -> bool:
+    a, b = _fold(word)
+    return a in words_set or b in words_set
 
 
 def _person_structured(seg: str, identifier: str, key_path: str, out: dict) -> None:
@@ -310,10 +391,11 @@ def _person_structured(seg: str, identifier: str, key_path: str, out: dict) -> N
     weak = any(p in NAME_KEYS_WEAK for p in parts) or "name" in parts
     if not (strong or part_key or weak):
         return
-    m = _STRUCT_NAME.match(seg)
-    if not m:
+    sp = _struct_name(seg)
+    if sp is None:
         return
-    name = m.group("n").rstrip()
+    name_start, name_end = sp
+    name = seg[name_start:name_end]
     words = name.replace(".", " ").split()
     if not words:
         return
@@ -327,16 +409,16 @@ def _person_structured(seg: str, identifier: str, key_path: str, out: dict) -> N
             return
         if words[0].lower() in _PLACE:
             return
-        out[(m.start("n"), m.start("n") + len(name))] = "person"
+        out[(name_start, name_end)] = "person"
         return
-    known = words[0].lower() in _FIRST or words[-1].lower() in _LAST
+    known = _in(_FIRST, words[0]) or _in(_LAST, words[-1])
     if strong or part_key:
         ok = known or _name_words_ok(words)
     else:
         ok = known
     if not ok or any(w.lower() in _PLACE for w in words):
         return
-    out[(m.start("n"), m.start("n") + len(name))] = "person"
+    out[(name_start, name_end)] = "person"
 
 
 # ---------------------------------------------------------------------------------------------- public API
@@ -377,6 +459,18 @@ def generate(fi: FileInfo, tokens: list[Token]) -> list[Candidate]:
         return []
     cands: dict[tuple[int, int, str], Candidate] = {}
     text = fi.text
+    if fi.fmt == "shell":    # e-mail addresses in unquoted command arguments (scp user@host:path, mail -s x a@b.c)
+        for a, b in _shell_gaps(text, tokens):
+            if b - a < 5:
+                continue
+            out: dict = {}
+            _email_spans(text[a:b], out)
+            for (s, e), kind in out.items():
+                key = (a + s, a + e, kind)
+                if key not in cands:
+                    c = make_candidate(fi, Token(a, b, "config_value"), a + s, a + e, kind, "G11")
+                    c.syntax_role = "cli_arg"
+                    cands[key] = c
     for tok in tokens:
         if tok.end - tok.start < 5:
             continue

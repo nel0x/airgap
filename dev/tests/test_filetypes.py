@@ -1,5 +1,6 @@
 import pytest
 
+from airgap import filetypes
 from test_lexers_helpers import mk
 
 
@@ -57,7 +58,7 @@ def test_minified_and_restricted():
     assert not mk("src/app.py", "x = 1\n" * 500).minified
     longline = "a" * 25_000
     fi = mk("blob.txt", longline + "\n")
-    assert fi.restricted
+    assert not fi.restricted and filetypes.long_line_spans(fi) == [(0, 25_000)]
     assert not mk("small.txt", "hello\n").restricted
     fi = mk("huge.txt", "a\n" * 2_600_000)
     assert fi.restricted

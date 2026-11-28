@@ -189,14 +189,21 @@ def test_cli_detector_timeout_and_crash(tmp_path, monkeypatch):
     stats = cli.run_sanitize(src, tmp_path / "o", tmp_path / "m.json",
                              deadline=Deadline(t0=time.monotonic() - 249.0))
     assert time.monotonic() - t < 10 and stats["detector_timeout"]
-    assert json.loads((tmp_path / "m.json").read_text()) == {}
+    # a missed deadline is not an empty finding: the fallback scanner still masks the credential
+    assert stats["outcome"] == "timed_out" and stats["unprotected"] == 0
+    assert list(json.loads((tmp_path / "m.json").read_text()).values()) == ["Rk81mZq0Lw77"]
+    assert b"Rk81mZq0Lw77" not in (tmp_path / "o" / ".env").read_bytes()
 
     def boom(files, deadline, judge=None):
         raise RuntimeError("secret value must not be logged")
 
     monkeypatch.setattr(pipeline, "detect", boom)
     stats = cli.run_sanitize(src, tmp_path / "o2", tmp_path / "m2.json")
-    assert (tmp_path / "o2" / ".env").exists() and stats["values"] == 0
+    assert (tmp_path / "o2" / ".env").exists() and stats["outcome"] == "failed" and stats["values"] == 1
+    assert b"Rk81mZq0Lw77" not in (tmp_path / "o2" / ".env").read_bytes()
+    restore.restore(tmp_path / "o2", tmp_path / "r2", tmp_path / "m2.json")
+    for rel, p in aio.list_files(src):
+        assert (tmp_path / "r2" / rel).read_bytes() == open(p, "rb").read()
 
 
 def test_cli_bad_args():

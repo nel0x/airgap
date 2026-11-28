@@ -4,6 +4,7 @@
 """
 from __future__ import annotations
 
+import dataclasses
 import re
 
 from .model import FileInfo
@@ -236,14 +237,17 @@ def _classify(fi: FileInfo) -> None:
     # statistics
     nlines, longest = _line_stats(fi)
     n = len(fi.text)
-    fi.restricted = bool(len(fi.raw) > RESTRICT_BYTES or n > RESTRICT_BYTES or longest > RESTRICT_LINE)
+    # only whole huge files are restricted; over-long lines get the reduced treatment line by line
+    # (see long_line_spans / view_without_long / view_only_long), everything else is lexed and scanned normally
+    fi.restricted = bool(len(fi.raw) > RESTRICT_BYTES or n > RESTRICT_BYTES)
     minified = False
     if not fi.binary and fmt in ("code", "json", "xml") and n >= MINIFIED_MIN_SIZE and nlines:
         minified = (n / nlines) > MINIFIED_MEAN_LINE
     if not fi.binary and ".min." in lower and fmt in ("code", "json", "xml") and n > 0:
         minified = True
     fi.minified = minified
-    fi.testvector = bool(not fi.binary and not fi.restricted and _is_testvector(fi, lower))
+    fi.testvector = bool(not fi.binary and not fi.restricted and longest <= RESTRICT_LINE
+                         and _is_testvector(fi, lower))
 
     # role: lockfile > minified > testvector > meta > test > docs > data > source
     stem = lower.split(".")[0].lstrip(".")
@@ -265,3 +269,76 @@ def _classify(fi: FileInfo) -> None:
     else:
         role = "source"
     fi.role = role
+
+
+# ---------------------------------------------------------------------------------------------
+# over-long lines: offset-preserving views
+# ---------------------------------------------------------------------------------------------
+def long_line_spans(fi: FileInfo) -> list[tuple[int, int]]:
+    """(start, end) of every line longer than RESTRICT_LINE chars (terminator excluded), in order."""
+    text = fi.text
+    n = len(text)
+    if n <= RESTRICT_LINE:
+        return []
+    out: list[tuple[int, int]] = []
+    ls = fi.line_starts
+    if ls:
+        for i, a in enumerate(ls):
+            b = ls[i + 1] if i + 1 < len(ls) else n
+            if b - a <= RESTRICT_LINE:
+                continue
+            while b > a and text[b - 1] in "\r\n":
+                b -= 1
+            if b - a > RESTRICT_LINE:
+                out.append((a, b))
+        return out
+    a = 0
+    find = text.find
+    while a <= n:
+        b = find("\n", a)
+        if b < 0:
+            b = n
+        e = b
+        while e > a and text[e - 1] == "\r":
+            e -= 1
+        if e - a > RESTRICT_LINE:
+            out.append((a, e))
+        a = b + 1
+    return out
+
+
+_NOT_EOL = re.compile(r"[^\r\n]")
+
+
+def _blank(seg: str) -> str:
+    if "\r" not in seg and "\n" not in seg:
+        return " " * len(seg)
+    return _NOT_EOL.sub(" ", seg)
+
+
+def view_without_long(fi: FileInfo, spans: list[tuple[int, int]]) -> FileInfo:
+    """Same offsets and line starts as ``fi``, the over-long lines replaced by spaces (for the lexers and the
+    generators that run on the normal lines)."""
+    text = fi.text
+    parts: list[str] = []
+    pos = 0
+    for a, b in spans:
+        parts.append(text[pos:a])
+        parts.append(_blank(text[a:b]))
+        pos = b
+    parts.append(text[pos:])
+    return dataclasses.replace(fi, text="".join(parts), restricted=False)
+
+
+def view_only_long(fi: FileInfo, spans: list[tuple[int, int]]) -> FileInfo:
+    """Same offsets, only the over-long lines kept, everything else blanked; marked restricted so that the
+    credential generators apply their reduced treatment (G2, windowed G5, G12)."""
+    text = fi.text
+    parts: list[str] = []
+    pos = 0
+    for a, b in spans:
+        parts.append(_blank(text[pos:a]))
+        parts.append(text[a:b])
+        pos = b
+    parts.append(_blank(text[pos:]))
+    return dataclasses.replace(fi, text="".join(parts), restricted=True)

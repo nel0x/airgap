@@ -32,11 +32,13 @@ MODULE CONTRACT - public functions every module must expose (signatures are bind
   surrogates.Factory(files: list[FileInfo], seed: str | None = None)
         .assign(spans_by_file) -> None   sets MaskSpan.surrogate; one value <-> one surrogate repo-wide
         .tag(value: str, kind: str) -> str   tag-style fallback surrogate
-  audit.apply(files: list[FileInfo], spans_by_file: dict[str, list[MaskSpan]], factory)
+  audit.apply(files: list[FileInfo], spans_by_file: dict[str, list[MaskSpan]], factory, deadline=None,
+              report=None)
         -> tuple[dict[str, bytes], dict[str, str]]    output bytes per rel + mapping surrogate -> original,
-        after post-conditions A1-A9 and their repairs
+        after post-conditions A1-A9 and their repairs; report["unprotected"] = files that lost masks
   restore.restore(src: Path, dst: Path, map_path: Path) -> None     offline, deterministic
-  pipeline.detect(files, deadline, judge=None) -> list[MaskSpan]    glue, see pipeline.py
+  pipeline.detect(files, deadline, judge=None, progress=None) -> pipeline.DetectResult
+        outcome (completed | failed | timed_out), spans, unfinished files; glue, see pipeline.py
   cli.main(argv=None) -> int ; cli.run_sanitize(src, dst, map_path, judge=None) -> dict
         ``judge(clusters, cands, files, profile) -> dict[cluster.key, 'SECRET'|'SAFE']`` replaces Mellum
         (used by the dev oracle); the gateway itself never reads labels.
@@ -70,6 +72,7 @@ class FileInfo:
     testvector: bool = False
     minified: bool = False
     restricted: bool = False      # > 5 MB or lines > 20 000 chars: only G2, G5 (windowed) and G12 run
+    token_spans: list = field(default_factory=list)  # sorted (start, end) of the lexer tokens, set by gather
 
     def line_of(self, offset: int) -> int:
         """1-based line number of a char offset."""
@@ -171,3 +174,4 @@ class MaskSpan:
     raw: bool = False
     syntax_role: str = "string_literal"
     surrogate: str = ""           # set by surrogates.Factory.assign
+    confirmed: bool = True        # False: masked only because no verdict exists (fail closed); limits A6 repeats

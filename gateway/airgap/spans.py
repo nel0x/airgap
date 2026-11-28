@@ -75,6 +75,8 @@ def _merge_into(cur: MaskSpan, nxt: MaskSpan) -> None:
         cur.kind = nxt.kind
     if not cur.quote and nxt.quote:
         cur.quote, cur.raw = nxt.quote, nxt.raw
+    if nxt.confirmed:
+        cur.confirmed = True
 
 
 def normalize(spans: list[MaskSpan], files: dict[str, FileInfo]) -> dict[str, list[MaskSpan]]:
@@ -112,6 +114,8 @@ def normalize(spans: list[MaskSpan], files: dict[str, FileInfo]) -> dict[str, li
         for sp in lst:
             if merged and sp.start <= merged[-1].end:
                 cur = merged[-1]
+                if sp.confirmed:
+                    cur.confirmed = True
                 if sp.end > cur.end or sp.kind != cur.kind:
                     old = (cur.start, cur.end)
                     _merge_into(cur, sp)

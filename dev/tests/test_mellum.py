@@ -174,7 +174,8 @@ def test_happy_path(env, server):
     assert body["model"] == mellum.DEFAULT_MODEL
     assert m.auth[0] == "Bearer " + FAKE_KEY
     prompt = body["messages"][0]["content"]
-    assert "FILE: app/conf.py" in prompt and "[2] L20 value «value20»" in prompt
+    assert "FILE app/conf.py" in prompt and "[2] «value20»" in prompt
+    assert "chat_template_kwargs" not in body                       # thinking stays on by default
 
 
 def test_prompt_shape(env, server):
@@ -188,9 +189,9 @@ def test_prompt_shape(env, server):
     mellum.judge(c, clusters, cands, {fi.rel: fi}, prof)
     prompt = m.calls[0]["messages"][0]["content"]
     assert "internal zones: corp.example" in prompt and "fictional people: Jo Test" in prompt
-    assert "decoded=«decoded-form»" in prompt
-    assert "   20| line20" in prompt and "line31" not in prompt     # +-10 window
-    assert prompt.count("EXAMPLES") == 1
+    assert "(decodes to: decoded-form)" in prompt
+    assert "line9" not in prompt and "line11" not in prompt         # only the candidate's own line, no window
+    assert "EXAMPLES" not in prompt and len(prompt) < 900           # compact: rules, facts, one item, answer format
 
 
 def test_429_retry_after(env, server):
@@ -254,14 +255,15 @@ def test_network_error(env):
     assert c.sleeps == [2.0, 4.0]
 
 
-def test_empty_answer_retry_1_5x(env, server):
+def test_empty_answer_single_item_is_judged_without_thinking(env, server):
     m = server([ok(""), ok("1: SECRET")])
     env(m)
     c = make_client()
     fi = repo()
     _, r = judge(c, fi, [4])
     assert r.verdicts == {"k0": "SECRET"}
-    assert [x["max_tokens"] for x in m.calls] == [1150, int(1150 * 1.5)]
+    assert [x["max_tokens"] for x in m.calls] == [1200, 112]        # no second try with more thinking tokens
+    assert "chat_template_kwargs" not in m.calls[0] and m.calls[1]["chat_template_kwargs"] == {"enable_thinking": False}
 
 
 def test_empty_answer_then_split(env, server):
@@ -275,7 +277,7 @@ def test_empty_answer_then_split(env, server):
     _, r = judge(c, fi, [2, 4, 6, 8])
     assert set(r.verdicts) == {"k0", "k1", "k2", "k3"}
     assert all(v == "SAFE" for v in r.verdicts.values())
-    assert len(m.calls) == 4       # full, retry (1.5x), two halves
+    assert len(m.calls) == 3       # full, then two halves; never the same batch again with more tokens
 
 
 def test_think_block_only_is_empty(env, server):
@@ -319,13 +321,12 @@ def test_parser_formats():
 
 
 def test_plus_lines_verbatim_only(env, server):
-    m = server([ok("1: SAFE\n+ L5: value5\n+ L6: not-on-the-line\n+ L30: value30\n+ L7: 'value7'\n")])
+    m = server([ok("1: SAFE\n+ L6: value6\n+ L6: not-on-the-line\n+ L30: value30\n")])
     env(m)
     c = make_client()
     fi = repo()
-    _, r = judge(c, fi, [6])           # window L1..L16 -> L30 is outside the excerpt
-    assert ("app/conf.py", 5, "value5") in r.extras
-    assert ("app/conf.py", 7, "value7") in r.extras
+    _, r = judge(c, fi, [6])           # only L6 was shown -> L30 is outside
+    assert ("app/conf.py", 6, "value6") in r.extras
     assert all(e[2] != "not-on-the-line" and e[1] != 30 for e in r.extras)
 
 
@@ -368,7 +369,7 @@ def test_headers_update_limits(env, server):
     c = make_client()
     c.complete("p", 10)
     assert c._rq.cap == 3 and c._rq.level <= 0.5
-    assert c._tk.cap == 7000 and c._tk.level <= 6000
+    assert c._tk.cap == 7000 * mellum.TPM_SHARE and c._tk.level <= 6000 - 7000 * (1 - mellum.TPM_SHARE)
 
 
 def test_limiter_waits_when_empty(env, server):
@@ -436,7 +437,7 @@ def test_small_files_are_packed(env, server):
             clusters.append(a)
     r = mellum.judge(c, clusters, cands, files, RepoProfile())
     assert len(r.verdicts) == 10 and len(m.calls) == 1
-    assert "FILE: d/f0.py" in m.calls[0]["messages"][0]["content"] and "FILE: d/f4.py" in m.calls[0]["messages"][0]["content"]
+    assert "FILE d/f0.py" in m.calls[0]["messages"][0]["content"] and "FILE d/f4.py" in m.calls[0]["messages"][0]["content"]
 
 
 def test_long_line_is_cut_around_candidate(env, server):
@@ -497,3 +498,91 @@ def test_key_never_in_stderr(env, server, capsys, tmp_path):
     assert err and FAKE_KEY not in err and "sk-canary" not in err
     for p in tmp_path.iterdir():
         assert FAKE_KEY not in p.read_text()
+
+
+# ---- compact prompt, thinking switch and overflow (added after measuring the live model)
+
+def _items(n):
+    fi = repo(n_lines=max(40, n + 1))
+    clusters, cands = make_clusters(fi, list(range(1, n + 1)))
+    return [mellum._Item(cl, [c]) for cl, c in zip(clusters, cands)]
+
+
+def test_batches_all_thinking_when_budget_allows():
+    b = mellum._make_batches(_items(40), max_requests=5)
+    assert [len(x) for x, _ in b] == [14, 13, 13] and all(t for _, t in b)
+
+
+def test_batches_overflow_goes_without_thinking():
+    b = mellum._make_batches(_items(100), max_requests=4)          # 100 items would need 7 thinking requests
+    think = [x for x, t in b if t]
+    plain = [x for x, t in b if not t]
+    assert len(b) <= 4 and think and plain
+    assert sum(map(len, think)) + sum(map(len, plain)) == 100       # everybody gets a verdict
+    assert think[0][0].cluster.key == "k0"                          # the most urgent items get the thinking
+
+
+def test_batches_mode_on_leaves_overflow_unasked():
+    b = mellum._make_batches(_items(100), max_requests=2, mode="on")
+    assert all(t for _, t in b) and sum(len(x) for x, _ in b) == 2 * mellum.BATCH_MAX
+
+
+def test_batches_beyond_any_budget_stay_unasked():
+    b = mellum._make_batches(_items(500), max_requests=2)
+    assert len(b) == 2 and sum(len(x) for x, _ in b) == 2 * mellum.NOTHINK_BATCH
+
+
+def test_mode_off_sends_the_no_thinking_switch(env, server, monkeypatch):
+    m = server([ok("1: SECRET\n2: SAFE\n")])
+    env(m)
+    monkeypatch.setenv("GATEWAY_THINK", "off")
+    _, r = judge(make_client(), repo(), [3, 20])
+    assert r.verdicts == {"k0": "SECRET", "k1": "SAFE"}
+    assert m.calls[0]["chat_template_kwargs"] == {"enable_thinking": False}
+    assert m.calls[0]["max_tokens"] == 12 * 2 + 100
+
+
+def test_rejected_no_thinking_switch_falls_back_to_thinking(env, server, monkeypatch):
+    m = server([{"status": 400, "headers": {}, "body": {"error": "unknown parameter"}}, ok("1: SAFE\n")])
+    env(m)
+    monkeypatch.setenv("GATEWAY_THINK", "off")
+    c = make_client()
+    _, r = judge(c, repo(), [3])
+    assert r.verdicts == {"k0": "SAFE"} and c.nothink_ok is False
+    assert "chat_template_kwargs" not in m.calls[1] and m.calls[1]["max_tokens"] == 300 + 900
+
+
+def test_scoped_ratelimit_headers_are_read(env, server):
+    hdr = {"x-ratelimit-api_key-limit-tokens": "50000", "x-ratelimit-api_key-remaining-tokens": "1200",
+           "x-ratelimit-team-limit-tokens": "2000000", "x-ratelimit-team-remaining-tokens": "1990000",
+           "x-ratelimit-api_key-limit-requests": "10", "x-ratelimit-api_key-remaining-requests": "3"}
+    m = server([ok("1: SAFE", headers=hdr)])
+    env(m)
+    c = make_client()
+    judge(c, repo(), [3])
+    assert c._tk.cap == 50000 * mellum.TPM_SHARE and c._tk.level == 0 and c._rq.level <= 3   # 1200 left is inside the reserve
+
+
+def test_runaway_thinking_is_bounded(env, server):
+    """A batch whose thinking never ends costs a bounded number of requests and still gets verdicts."""
+    holder = {}
+
+    def script(prompt):
+        body = holder["m"].calls[-1]                         # one batch -> requests arrive one after the other
+        if "chat_template_kwargs" not in body:
+            return ok("")                                    # thinking always runs out
+        return ok("\n".join(f"{i}: SAFE" for i in range(1, prompt.count("\n[") + 1)))
+    m = holder["m"] = server([script])
+    env(m)
+    c = make_client()
+    _, r = judge(c, repo(), list(range(2, 14)))             # 12 items: 1 + 2 + 4 thinking requests, then 4 without
+    assert len(r.verdicts) == 12 and len(m.calls) == 11
+    assert sum("chat_template_kwargs" in x for x in m.calls) == 4
+
+
+def test_profile_call_runs_without_thinking(env, server):
+    m = server([ok('{"internal_zones": ["corp.example"], "fictional_people": []}')])
+    env(m)
+    d = mellum.extract_profile(make_client(), "The zone corp.example is internal.")
+    assert d["internal_zones"] == ["corp.example"]
+    assert m.calls[0]["chat_template_kwargs"] == {"enable_thinking": False} and m.calls[0]["max_tokens"] == 600

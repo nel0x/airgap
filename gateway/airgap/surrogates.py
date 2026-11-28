@@ -32,6 +32,7 @@ UP, LO, DG = string.ascii_uppercase, string.ascii_lowercase, string.digits
 HEX_LO, HEX_UP = "0123456789abcdef", "0123456789ABCDEF"
 LABEL = LO + DG
 MAX_TRIES = 32
+MIN_FPS_LEN = 6        # shorter values get a tag-style surrogate (see _draw)
 CHECK_ALL_BELOW = 10           # surrogates with fewer random chars are always checked one by one
 
 TAG_TYPES = {"credential": "PW", "token": "TOK", "private_key": "KEY", "url_cred": "URL", "ip": "IP",
@@ -179,6 +180,12 @@ class Factory:
             # a value of a few chars (say "0") may be unavoidable inside any tag; the scorer ignores such
             # short strings when they also occur elsewhere in the file, so the window rule is relaxed late
             if self._ok_global(cand, value, strict=i < MAX_TRIES):
+                self._register(value, cand)
+                return cand
+        for _ in range(MAX_TRIES * 4):                      # last resort: only what restore strictly needs
+            cand = self._tag_text(kind or info.kind) + "".join(self.rng.choice(LABEL) for _ in range(8))
+            if cand not in self.by_surr and cand not in self.corpus \
+                    and not any(len(t) >= MIN_FPS_LEN and (cand in t or t in cand) for t in self.by_surr):
                 self._register(value, cand)
                 return cand
         raise RuntimeError("no free tag surrogate")
@@ -333,7 +340,9 @@ class Factory:
     # ------------------------------------------------------------------ drawing
 
     def _draw(self, value: str, info: _Info) -> _Draw:
-        if self.style == "tag":
+        if self.style == "tag" or len(value) < MIN_FPS_LEN:
+            # a format-preserving surrogate of a few characters ("A", "k7") occurs all over the corpus and inside
+            # every other surrogate, so restore could never tell it apart: very short values always get a tag
             return _Draw(self._tag_text(info.kind), n_random=4, fixed_run=99, typed=True)
         gen = self._generator(value, info)
         for _ in range(MAX_TRIES):

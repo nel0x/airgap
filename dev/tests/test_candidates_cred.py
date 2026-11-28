@@ -363,9 +363,9 @@ def test_g5_raw_text_outside_tokens():
 
 
 def test_g5_random_lowercase_words_and_mixed_words_in_comments():
-    text = "// fallback: xjbhmcklqt\n// temp creds hrgwfuov7 here\n"
+    text = "// fallback: vqnzrtkwpd\n// temp creds hrgwfuov7 here\n"
     _, cands = gen(text, rel="a.go", lang="go")
-    has(cands, text, "xjbhmcklqt", "G5")
+    has(cands, text, "vqnzrtkwpd", "G5")
     has(cands, text, "hrgwfuov7")
 
 
@@ -402,11 +402,11 @@ def test_g5_windowed_run_across_a_window_border_is_not_cut():
 def test_g6_comment_prose_in_several_languages():
     text = ("# Demo-Login ist noch Hx7pQ2mv\n"
             "// the old unlock code was wqz917bmr480\n"
-            "# TODO remove before release, staging login is drkwzrgjq\n"
+            "# TODO remove before release, staging login is mfqhzvtkb\n"
             "# пароль: Zr5Tq8Lm\n"
             "# le mot de passe est Pf3Kd9Wq\n")
     _, cands = gen(text, rel="x.sh", fmt="shell")
-    for v in ("Hx7pQ2mv", "wqz917bmr480", "drkwzrgjq", "Zr5Tq8Lm", "Pf3Kd9Wq"):
+    for v in ("Hx7pQ2mv", "wqz917bmr480", "mfqhzvtkb", "Zr5Tq8Lm", "Pf3Kd9Wq"):
         c = has(cands, text, v, "G6")
         assert c.syntax_role == "comment"
     assert all(c.value.lower() not in ("demo-login", "the", "still", "release") for c in cands)

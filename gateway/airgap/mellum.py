@@ -24,12 +24,16 @@ DEFAULT_MODEL = "JetBrains/Mellum2.1-12B-A2.5B-Thinking"
 PROFILE_KEYS = ("internal_zones", "internal_hosts", "public_exceptions", "own_cidrs", "own_ips",
                 "external_hosts", "external_ips", "fictional_people")
 
-BATCH_TARGET = 12          # items per request (spec: 8-15)
-BATCH_MIN = 8
-BATCH_MAX = 15
-INPUT_CHARS = 8000         # ~2500 tokens of excerpt per request
-LINE_WIDTH = 240
-VALUE_WIDTH = 200
+# Measured on the live model with invented cases: the answer quality comes from the model's thinking, not from
+# context. Surrounding lines and few-shot examples made verdicts worse and thinking longer; a compact rule text
+# plus the candidate's own line gave 29/29 at ~220 tokens per verdict (the old prompt needed ~1500).
+BATCH_MAX = 15             # items per thinking request (~12 s, ~3-4k tokens)
+NOTHINK_BATCH = 40         # items per request without thinking (~1 s, ~55 tokens per verdict, less accurate)
+REQUESTS_PER_MIN = 6.0     # planning value: 6 thinking requests of ~5k tokens stay near 30k tokens per minute
+TPM_SHARE = 0.6            # use at most this share of the key's tokens-per-minute limit (GATEWAY_TPM_SHARE)
+PROFILE_CHARS = 8000       # policy text sent with the profile call (~2000 tokens)
+LINE_WIDTH = 200
+VALUE_WIDTH = 120
 
 
 # --------------------------------------------------------------------------------------------- limiter
@@ -64,6 +68,19 @@ def _int_header(headers: dict, name: str) -> int | None:
         return None
 
 
+def _scoped_header(headers: dict, what: str, kind: str) -> int | None:
+    """Smallest value over all scopes. The proxy sends x-ratelimit-<scope>-<what>-<kind> with the scopes api_key,
+    team_member and team; the plain OpenAI name x-ratelimit-<what>-<kind> is accepted too."""
+    best = None
+    for name in headers:
+        low = name.lower()
+        if low.startswith("x-ratelimit-") and low.endswith(f"-{what}-{kind}") or low == f"x-ratelimit-{what}-{kind}":
+            v = _int_header(headers, name)
+            if v is not None and (best is None or v < best):
+                best = v
+    return best
+
+
 # --------------------------------------------------------------------------------------------- client
 
 class Client:
@@ -79,6 +96,8 @@ class Client:
         self.backoff = (2.0, 4.0)    # sleeps between the 3 attempts for 5xx / network errors
         self.enabled = False
         self.requests = 0
+        self.tpm_share = TPM_SHARE
+        self.nothink_ok = True       # False once the server rejected the request parameter that switches thinking off
         try:
             self._key = env("MELLUM_KEY").strip()
             self.model = env("MELLUM_MODEL") or DEFAULT_MODEL
@@ -87,8 +106,9 @@ class Client:
             now = self._clock()
             self._lock = threading.Lock()
             self._sem = threading.Semaphore(self.max_parallel)
+            self.tpm_share = min(1.0, max(0.1, env_float("GATEWAY_TPM_SHARE", TPM_SHARE)))
             self._rq = _Bucket(env_float("GATEWAY_RPM", 10), now)
-            self._tk = _Bucket(env_float("GATEWAY_TPM", 50000), now)
+            self._tk = _Bucket(env_float("GATEWAY_TPM", 50000) * self.tpm_share, now)
             self._blocked_until = 0.0
             cache = env("GATEWAY_CACHE_DIR")
             self._cache = Path(cache) if cache else None
@@ -108,24 +128,24 @@ class Client:
 
     # ---- cache
 
-    def _cache_path(self, prompt: str) -> Path | None:
+    def _cache_path(self, prompt: str, think: bool = True) -> Path | None:
         if self._cache is None:
             return None
-        h = hashlib.sha256((self.model + prompt).encode("utf-8", "surrogateescape")).hexdigest()
+        h = hashlib.sha256((self.model + ("" if think else "\0nothink\0") + prompt).encode("utf-8", "surrogateescape")).hexdigest()
         return self._cache / f"{h}.json"
 
-    def _cache_get(self, prompt: str) -> str | None:
+    def _cache_get(self, prompt: str, think: bool = True) -> str | None:
         try:
-            p = self._cache_path(prompt)
+            p = self._cache_path(prompt, think)
             if p is not None and p.is_file():
                 return json.loads(p.read_text("utf-8"))["text"]
         except Exception:  # noqa: BLE001
             pass
         return None
 
-    def _cache_put(self, prompt: str, text: str) -> None:
+    def _cache_put(self, prompt: str, text: str, think: bool = True) -> None:
         try:
-            p = self._cache_path(prompt)
+            p = self._cache_path(prompt, think)
             if p is None or not text:
                 return
             p.parent.mkdir(parents=True, exist_ok=True)
@@ -163,27 +183,32 @@ class Client:
             if used:  # settle the estimate against the real consumption
                 self._tk.level = min(self._tk.cap, self._tk.level + est_cost - used)
             for bucket, kind in ((self._rq, "requests"), (self._tk, "tokens")):
-                lim = _int_header(headers, f"x-ratelimit-limit-{kind}")
-                rem = _int_header(headers, f"x-ratelimit-remaining-{kind}")
+                lim = _scoped_header(headers, "limit", kind)
+                rem = _scoped_header(headers, "remaining", kind)
+                share = self.tpm_share if kind == "tokens" else 1.0
                 if lim and lim > 0:
-                    bucket.cap = float(lim)
+                    bucket.cap = float(lim) * share
                     bucket.level = min(bucket.level, bucket.cap)
                 if rem is not None and rem >= 0:
-                    bucket.level = min(bucket.level, float(rem))
+                    reserve = float(lim) * (1.0 - share) if lim and lim > 0 else 0.0   # the part we never touch
+                    bucket.level = min(bucket.level, max(0.0, float(rem) - reserve))
 
     # ---- one HTTP attempt
 
-    def _http(self, prompt: str, max_tokens: int):
+    def _http(self, prompt: str, max_tokens: int, think: bool = True):
         """-> (status, body_bytes, headers). status 0 = network error / timeout, -1 = no time left."""
         timeout = min(self.max_timeout, self.deadline.finalize_at - self._clock() - self.margin)
         if timeout < 1.0:
             return -1, b"", {}
-        payload = json.dumps({
+        body = {
             "model": self.model,
             "messages": [{"role": "user", "content": prompt}],
             "temperature": 0,
             "max_tokens": int(max_tokens),
-        }).encode("utf-8")
+        }
+        if not think:
+            body["chat_template_kwargs"] = {"enable_thinking": False}
+        payload = json.dumps(body).encode("utf-8")
         req = urllib.request.Request(self.url, data=payload, method="POST", headers={
             "Content-Type": "application/json",
             "Authorization": "Bearer " + self._key,
@@ -228,18 +253,19 @@ class Client:
 
     # ---- public call
 
-    def complete(self, prompt: str, max_tokens: int) -> str | None:
-        """Answer text ('' = empty answer, None = no answer at all: error, limit or deadline). Never raises."""
+    def complete(self, prompt: str, max_tokens: int, think: bool = True) -> str | None:
+        """Answer text ('' = empty answer, None = no answer at all: error, limit or deadline). Never raises.
+        think=False asks the model to answer without its thinking phase (much cheaper, less accurate)."""
         if not self.enabled:
             return None
         try:
-            return self._complete(prompt, int(max_tokens))
+            return self._complete(prompt, int(max_tokens), think)
         except Exception as exc:  # noqa: BLE001
             log(f"mellum complete failed: {type(exc).__name__}", "warn")
             return None
 
-    def _complete(self, prompt: str, max_tokens: int) -> str | None:
-        cached = self._cache_get(prompt)
+    def _complete(self, prompt: str, max_tokens: int, think: bool = True) -> str | None:
+        cached = self._cache_get(prompt, think)
         if cached is not None:
             return cached
         est = len(prompt) / 3.0 + max_tokens
@@ -250,7 +276,7 @@ class Client:
                 if not self._acquire(est):
                     return None
                 self.requests += 1
-                status, body, headers = self._http(prompt, max_tokens)
+                status, body, headers = self._http(prompt, max_tokens, think)
             if status == -1:
                 return None
             if status == 200:
@@ -258,7 +284,7 @@ class Client:
                 with self._lock:
                     self.usage_tokens += used
                 self._update_limits(headers, est, used)
-                self._cache_put(prompt, text)
+                self._cache_put(prompt, text, think)
                 return text
             self._update_limits(headers, est, None)
             if status == 429:
@@ -286,6 +312,8 @@ class Client:
                 self._sleep(delay)
                 continue
             log(f"mellum http {status}", "warn")   # 4xx other than 429: retrying will not help
+            if not think and status in (400, 422):
+                self.nothink_ok = False             # the caller falls back to a normal thinking request
             return None
 
     def ask(self, prompt: str, max_tokens: int) -> str | None:
@@ -329,8 +357,10 @@ def extract_profile(client: Client, policy_text: str) -> dict | None:
     try:
         if client is None or not client.enabled or not (policy_text or "").strip():
             return None
-        prompt = _PROFILE_PROMPT + policy_text[:14000]
-        text = client.ask(prompt, 3000)
+        prompt = _PROFILE_PROMPT + policy_text[:PROFILE_CHARS]
+        text = client.complete(prompt, 600, think=False) if client.nothink_ok else None
+        if text is None and not client.nothink_ok:           # switch rejected by the server: one thinking request
+            text = client.complete(prompt, 2500)
         return parse_profile(text or "")
     except Exception as exc:  # noqa: BLE001
         log(f"extract_profile failed: {type(exc).__name__}", "warn")
@@ -363,38 +393,14 @@ def parse_profile(text: str) -> dict | None:
 
 # --------------------------------------------------------------------------------------------- judge prompt
 
-_HEAD = """You review values found in a software repository before the repository is sent to an outside party.
-For every numbered candidate decide: SECRET or SAFE.
-SECRET = real credential (password, API key, token, private key material), internal host, internal or company-owned IP address,
-personal data of a real person (private e-mail, phone number, home address, IBAN).
-SAFE = hash or checksum, version, date, ID, placeholder or template, well-known public example value, public service or host,
-generic network (localhost, private range written as a CIDR), role mailbox, fictional or declared test person, identifier,
-file path, harmless text. The shape of a value does not decide; the context does.
-Keep in mind:
-- Credentials in tests, fixtures, examples and documentation count as SECRET too. Only placeholders (changeme, xxxx, <password>,
-  ${VAR}), dictionary words used as dummy text and well-known public sample values are SAFE.
-- Names can be deliberately harmless (ident, ref, proof, blob, tag, build). A long random mixed-case alphanumeric value assigned to
-  such a key in a config file is SECRET unless the context shows it is a hash, checksum, public ID or a protocol test vector.
-- A host with an infrastructure name (db, vault, kibana, registry, ci ...) on a company domain that is not a well-known public
-  service is internal -> SECRET, especially when the same URL carries a token or password.
-
-EXAMPLES (invented):
-1. `db_pass = "Qm7!vR2zLp9x"` value «Qm7!vR2zLp9x» -> SECRET (real-looking password, no placeholder or hash context)
-2. `GIT_COMMIT = "9be41c07d2"` value «9be41c07d2» -> SAFE (commit hash)
-3. `api_key = "${VENDOR_API_KEY}"` value «${VENDOR_API_KEY}» -> SAFE (template placeholder)
-4. `secret_file = "/etc/app/token.txt"` value «/etc/app/token.txt» -> SAFE (metadata under a credential name: path)
-5. `upstream = "build7.corp.example-internal.test"` where the repo context lists example-internal.test as internal -> SECRET (internal host)
-6. `proxy = "relay.public-saas.example"` described as a third-party service -> SAFE (public host)
-7. `notify = "ops-desk@company.example"` value «ops-desk@company.example» -> SAFE (role mailbox); `owner_mail = "karl.brandt@gmail.example"` for a real employee -> SECRET
-8. `trusted = "10.44.8.0/24"` where the repo context says 10.44.8.0/24 is the company network -> SECRET; `allow = "172.16.0.0/12"` -> SAFE (generic private range)
-9. `'password' => 'kqzvbw',` in a test fixture, value «kqzvbw» -> SECRET (short random password; tests hold real credentials too)
-10. `partner_ref: hT3kV9qLm2ZxW8nB4cR7yPf6` in a YAML config -> SECRET (random key behind a harmless name); `expected_digest: 5f1c0e9a7b42d8e36f1c0e9a7b42d8e3` -> SAFE (checksum)
-
+_HEAD = """Classify each numbered value from a source repository as SECRET or SAFE.
+SECRET: real password, key or token (also in tests, examples and docs), internal host, company-owned or concrete private IP, personal data of a real person.
+SAFE: hash or checksum, ID/UUID, version, date, placeholder or template, public example value, public service host, generic network range, role mailbox, fictional or test person, identifier, path, plain text.
 """
 
-_TAIL = """Answer with exactly one line per candidate, in the form "<n>: SECRET" or "<n>: SAFE", and nothing else.
-Only if the excerpt contains an obvious secret that is not in the candidate list, you may add afterwards a line
-"+ L<line>: <value>" with the value copied exactly from that line."""
+_TAIL = 'Answer with one line per number, "<n>: SECRET" or "<n>: SAFE", nothing else.'
+
+_COMMENT_START = ("#", "//", "--", "/*", "*", "<!--", ";", "%", "rem ", "REM ")
 
 
 def _short(v: str, width: int = VALUE_WIDTH) -> str:
@@ -402,24 +408,26 @@ def _short(v: str, width: int = VALUE_WIDTH) -> str:
 
 
 def _profile_block(profile: RepoProfile | None) -> str:
+    """One 'Repo facts:' line, or '' when the profile is empty."""
     if profile is None:
-        return "REPO CONTEXT: none"
+        return ""
     parts = []
     spec = (("internal zones", profile.internal_zones | profile.internal_hosts),
-            ("public exceptions", profile.public_exceptions),
+            ("public exceptions", profile.public_exceptions | profile.external_hosts),
             ("company networks", profile.own_cidrs | profile.own_ips),
+            ("external IPs", profile.external_ips),
             ("company domains", profile.org_domains),
             ("fictional people", profile.fictional_people))
     for label, vals in spec:
         out, used = [], 0
         for v in sorted(vals):
-            if used + len(v) > 260 or len(out) >= 12:
+            if used + len(v) > 200 or len(out) >= 10:
                 break
             out.append(v)
             used += len(v) + 2
         if out:
             parts.append(f"{label}: {', '.join(out)}")
-    return "REPO CONTEXT: " + (" | ".join(parts) if parts else "none")
+    return ("Repo facts: " + "; ".join(parts) + ".\n") if parts else ""
 
 
 class _Item:
@@ -431,29 +439,28 @@ class _Item:
         self.file = reps[0].file
 
 
-def _excerpt(fi: FileInfo, wanted: dict[int, int], radius: int) -> tuple[str, list[tuple[int, int]]]:
-    """Merged +-radius windows around the wanted lines (line -> column). Returns text and the covered ranges."""
-    nlines = len(fi.line_starts)
-    ranges: list[list[int]] = []
-    for ln in sorted(wanted):
-        lo, hi = max(1, ln - radius), min(nlines, ln + radius)
-        if ranges and lo <= ranges[-1][1] + 1:
-            ranges[-1][1] = max(ranges[-1][1], hi)
-        else:
-            ranges.append([lo, hi])
-    out = []
-    for k, (lo, hi) in enumerate(ranges):
-        if k:
-            out.append("  ...|")
-        for n in range(lo, hi + 1):
-            t = fi.line_text(n)
-            if len(t) > LINE_WIDTH:
-                col = wanted.get(n)
-                start = max(0, col - 1 - 60) if col else 0
-                seg = t[start:start + LINE_WIDTH]
-                t = ("..." if start else "") + seg + ("..." if start + LINE_WIDTH < len(t) else "")
-            out.append(f"{n:>5}| {t}")
-    return "\n".join(out), [(a, b) for a, b in ranges]
+def _mark(c: Candidate) -> str:
+    """The candidate's own line with the value between « », cut to LINE_WIDTH around it."""
+    v = c.value
+    shown = v if len(v) <= VALUE_WIDTH else v[:VALUE_WIDTH - 24] + "..." + v[-20:]
+    line = c.line_text or ""
+    i = line.find(v)
+    if i < 0:
+        return f"«{shown}»"
+    room = max(0, LINE_WIDTH - len(shown))
+    left = line[max(0, i - (2 * room) // 3):i]
+    right = line[i + len(v):i + len(v) + room - len(left)]
+    return (left.lstrip() + "«" + shown + "»" + right.rstrip()).strip()
+
+
+def _comment_above(fi: FileInfo | None, line: int) -> str:
+    """The line directly above when it is a comment: often the only place that says whose host or key this is."""
+    if fi is None or line < 2 or line - 1 > len(fi.line_starts):
+        return ""
+    t = fi.line_text(line - 1).strip()
+    if 3 <= len(t) <= 160 and t.startswith(_COMMENT_START):
+        return t
+    return ""
 
 
 class _Prompt:
@@ -468,43 +475,26 @@ class _Prompt:
 def _build_prompt(items: list[_Item], files: dict[str, FileInfo], profile: RepoProfile | None) -> _Prompt:
     p = _Prompt()
     p.items = items
-    groups: list[tuple[str, list[_Item]]] = []
-    for it in items:
-        if groups and groups[-1][0] == it.file:
-            groups[-1][1].append(it)
-        else:
-            groups.append((it.file, [it]))
-    per_section = max(1500, INPUT_CHARS // max(1, len(groups)))
-    sections = []
-    n = 0
-    for rel, its in groups:
-        fi = files.get(rel)
-        wanted: dict[int, int] = {}
-        for it in its:
-            for c in it.reps:
-                if c.file == rel and c.line > 0:
-                    wanted.setdefault(c.line, c.col)
-        body, ranges = "", []
-        if fi is not None and wanted:
-            for radius in (10, 6, 3, 1, 0):
-                body, ranges = _excerpt(fi, {k: v for k, v in wanted.items() if k <= len(fi.line_starts)}, radius)
-                if len(body) <= per_section:
-                    break
-        p.windows.append((rel, ranges))
-        fmt = f"{fi.fmt}, role: {fi.role}" if fi is not None else "unknown"
-        lines = [f"FILE: {rel} ({fmt})", "EXCERPT:", body or "  (not available)", "CANDIDATES:"]
-        for it in its:
-            n += 1
-            first = it.reps[0]
-            s = f"[{n}] L{first.line} value «{_short(first.value)}» kind={first.kind}"
-            if first.decoded:
-                s += f" decoded=«{_short(first.decoded)}»"
-            for c in it.reps[1:]:
-                where = f"L{c.line}" if c.file == rel else f"{c.file}:L{c.line}"
-                s += f"; also «{_short(c.value, 80)}» ({where})"
-            lines.append(s)
-        sections.append("\n".join(lines))
-    p.text = _HEAD + _profile_block(profile) + "\n\n" + "\n\n".join(sections) + "\n\n" + _TAIL
+    out = [_HEAD + _profile_block(profile)]
+    last = None
+    for n, it in enumerate(items, 1):
+        first = it.reps[0]
+        if it.file != last:
+            out.append(f"FILE {it.file}")
+            last = it.file
+        note = _comment_above(files.get(first.file), first.line)
+        if note:
+            out.append(f"    {_short(note, 160)}")
+        s = f"[{n}] {_mark(first)}"
+        if first.decoded and first.decoded != first.value:
+            s += f"   (decodes to: {_short(first.decoded, 80)})"
+        more = [c.value for c in it.reps[1:] if c.value != first.value]
+        if more:
+            s += "   (same pattern: " + ", ".join(f"«{_short(v, 48)}»" for v in more) + ")"
+        out.append(s)
+        p.windows.append((first.file, [(first.line, first.line)]))
+    out.append(_TAIL)
+    p.text = "\n".join(out)
     return p
 
 
@@ -540,52 +530,51 @@ def parse_answer(text: str, n_items: int) -> tuple[dict[int, str], list[tuple[in
 
 # --------------------------------------------------------------------------------------------- batching
 
-def _make_batches(items: list[_Item]) -> list[list[_Item]]:
-    """Deterministic batches. Per file: balanced chunks of at most BATCH_MAX (target 12). Chunks smaller than
-    BATCH_MIN are packed together (in priority order) so that few requests are needed."""
-    order: list[str] = []
-    by_file: dict[str, list[_Item]] = {}
-    for it in items:
-        if it.file not in by_file:
-            by_file[it.file] = []
-            order.append(it.file)
-        by_file[it.file].append(it)
-    full: list[list[_Item]] = []
-    small: list[list[_Item]] = []
-    for rel in order:
-        its = by_file[rel]
-        k = -(-len(its) // BATCH_TARGET)
-        if len(its) > BATCH_MAX:
-            base, extra = divmod(len(its), k)
-            chunks, pos = [], 0
-            for j in range(k):
-                size = base + (1 if j < extra else 0)
-                chunks.append(its[pos:pos + size])
-                pos += size
-        else:
-            chunks = [its]
-        for ch in chunks:
-            (full if len(ch) >= BATCH_MIN else small).append(ch)
-    packed: list[list[_Item]] = []
-    cur: list[_Item] = []
-    for ch in small:
-        if cur and len(cur) + len(ch) > BATCH_MAX:
-            packed.append(cur)
-            cur = []
-        cur = cur + ch
-        if len(cur) >= BATCH_TARGET:
-            packed.append(cur)
-            cur = []
-    if cur:
-        packed.append(cur)
-    batches = full + packed
-    rank = {id(it): i for i, it in enumerate(items)}
-    batches.sort(key=lambda b: min(rank[id(x)] for x in b))      # most urgent batch first
-    return batches
+def _chunks(items: list[_Item], size: int) -> list[list[_Item]]:
+    """Balanced chunks of at most ``size`` in priority order; inside a chunk the items of one file stay together."""
+    if not items:
+        return []
+    k = -(-len(items) // size)
+    base, extra = divmod(len(items), k)
+    out, pos = [], 0
+    for j in range(k):
+        n = base + (1 if j < extra else 0)
+        ch = items[pos:pos + n]
+        first_seen = {}
+        for i, it in enumerate(ch):
+            first_seen.setdefault(it.file, i)
+        ch.sort(key=lambda it: first_seen[it.file])      # stable: keeps priority order within a file
+        out.append(ch)
+        pos += n
+    return out
 
 
-def _max_tokens(n: int) -> int:
-    return 350 * n + 800
+def _make_batches(items: list[_Item], max_requests: int | None = None, mode: str = "auto") -> list[tuple[list[_Item], bool]]:
+    """-> [(batch, think)]. Items arrive in priority order. As many as the request budget allows are judged with
+    thinking; mode 'auto' sends the overflow without thinking instead of leaving it without a verdict, 'on' never
+    does that, 'off' sends everything without thinking. Whatever still does not fit gets no batch (fail closed)."""
+    n = len(items)
+    if n == 0:
+        return []
+    if mode == "off":
+        plain = _chunks(items, NOTHINK_BATCH)
+        return [(b, False) for b in (plain if max_requests is None else plain[:max(0, max_requests)])]
+    need = -(-n // BATCH_MAX)
+    if max_requests is None or need <= max_requests:
+        return [(b, True) for b in _chunks(items, BATCH_MAX)]
+    r = max(0, max_requests)
+    if mode == "on":
+        return [(b, True) for b in _chunks(items[:r * BATCH_MAX], BATCH_MAX)]
+    t = r
+    while t > 0 and t + -(-(n - t * BATCH_MAX) // NOTHINK_BATCH) > r:
+        t -= 1
+    head = items[:t * BATCH_MAX]
+    tail = items[t * BATCH_MAX:t * BATCH_MAX + (r - t) * NOTHINK_BATCH]
+    return [(b, True) for b in _chunks(head, BATCH_MAX)] + [(b, False) for b in _chunks(tail, NOTHINK_BATCH)]
+
+
+def _max_tokens(n: int, think: bool = True) -> int:
+    return 300 * n + 900 if think else 12 * n + 100
 
 
 # --------------------------------------------------------------------------------------------- judge
@@ -607,12 +596,17 @@ def judge(client: Client, clusters: list[Cluster], cands: list[Candidate], files
                 reps = [by_id[i] for i in cl.members[:3] if i in by_id]
             if reps:
                 items.append(_Item(cl, reps))
-        batches = _make_batches(items)
-        log(f"mellum judge items={len(items)} batches={len(batches)}")
+        mode = (env("GATEWAY_THINK") or "auto").lower()
+        left = max(0.0, client.deadline.mellum_end - client._clock())
+        max_requests = max(1, int(left / 60.0 * REQUESTS_PER_MIN))
+        batches = _make_batches(items, max_requests, mode if mode in ("auto", "on", "off") else "auto")
+        asked = sum(len(b) for b, _ in batches)
+        log(f"mellum judge items={len(items)} batches={len(batches)} thinking={sum(1 for _, t in batches if t)} "
+            f"asked={asked} unasked={len(items) - asked}")
         extras_seen: set[tuple[str, int, str]] = set()
 
-        def run(batch: list[_Item]) -> tuple[dict[str, str], list[tuple[str, int, str]]]:
-            return _run_batch(client, batch, files, profile)
+        def run(job: tuple[list[_Item], bool]) -> tuple[dict[str, str], list[tuple[str, int, str]]]:
+            return _run_batch(client, job[0], files, profile, think=job[1])
 
         with ThreadPoolExecutor(max_workers=client.max_parallel) as pool:
             futures = [pool.submit(run, b) for b in batches]
@@ -636,21 +630,28 @@ def judge(client: Client, clusters: list[Cluster], cands: list[Candidate], files
 
 
 def _run_batch(client: Client, batch: list[_Item], files: dict[str, FileInfo], profile: RepoProfile,
-               depth: int = 0) -> tuple[dict[str, str], list[tuple[str, int, str]]]:
+               depth: int = 0, think: bool = True) -> tuple[dict[str, str], list[tuple[str, int, str]]]:
     if not batch:
         return {}, []
+    if not think and not client.nothink_ok:
+        think = True
     prompt = _build_prompt(batch, files, profile)
-    mt = _max_tokens(len(batch))
-    text = client.complete(prompt.text, mt)
-    if text == "":                                       # thinking ate max_tokens: one retry with 1.5x
-        text = client.complete(prompt.text, int(mt * 1.5))
+    mt = _max_tokens(len(batch), think)
+    text = client.complete(prompt.text, mt, think)
+    if text is None and not think and not client.nothink_ok:     # the switch was rejected: ask the normal way
+        return _run_batch(client, batch, files, profile, depth, True)
     if text == "":
-        if len(batch) > 1 and depth < 6:                 # still empty: halve the batch
+        # The thinking used up max_tokens without an answer. On the live model this is a loop over one item, and
+        # asking again with more tokens only burns them (one such batch cost 57k tokens). So: halve the batch
+        # at most twice, and judge whatever still loops without thinking.
+        if think and len(batch) > 1 and depth < 2:
             half = len(batch) // 2
-            v1, e1 = _run_batch(client, batch[:half], files, profile, depth + 1)
-            v2, e2 = _run_batch(client, batch[half:], files, profile, depth + 1)
+            v1, e1 = _run_batch(client, batch[:half], files, profile, depth + 1, think)
+            v2, e2 = _run_batch(client, batch[half:], files, profile, depth + 1, think)
             v1.update(v2)
             return v1, e1 + e2
+        if think and client.nothink_ok:
+            return _run_batch(client, batch, files, profile, depth + 1, False)
         return {}, []
     if text is None:
         return {}, []

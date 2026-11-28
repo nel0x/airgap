@@ -23,8 +23,13 @@ def cluster_key(c: Candidate, fi: FileInfo | None) -> tuple:
     loc = ("fmt:" + (fi.fmt or "text")) if fi is not None and getattr(fi, "testvector", False) else c.file
     ident = _IDENT_NORM.sub("", (c.identifier or "").lower())
     alpha = f.get("alpha") or alphabet_class(c.value[:F.MAX_ANALYSE])
+    # noise-like values (random, gibberish, impossible letter pairs) never share a cluster with readable ones:
+    # three representatives must speak for every member ("configured" next to "sskqnvbe" in one comment file)
+    v = c.value[:F.MAX_ANALYSE]
+    noise = "n" if (f.get("random") or f.get("gibberish") or f.get("noisy") or (
+        v.isalpha() and len(v) >= 6 and F.letter_noise(v))) else "p"
     return (loc, ident, alpha, F.length_bucket(len(c.value)), c.syntax_role,
-            ",".join(sorted(c.generators)), f.get("ekind") or c.kind)
+            ",".join(sorted(c.generators)), f.get("ekind") or c.kind, noise)
 
 
 def _points(c: Candidate) -> float:

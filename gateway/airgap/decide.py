@@ -43,6 +43,11 @@ def _specific(v: str) -> bool:
     return True
 
 
+def _strong_specific(v: str) -> bool:
+    """Long random value: the same text in another file is the same secret, whatever stands around it."""
+    return len(v) >= 12 and _specific(v) and " " not in v and F.is_random(v)
+
+
 def _cred_context(c: Candidate) -> bool:
     f = c.features or {}
     return (f.get("sem") in ("cred_strong", "cred_weak") or c.kind in ("credential", "url_cred", "token")
@@ -134,15 +139,18 @@ def _value_conflicts(cands: list[Candidate]) -> set[str]:
                 if m.verdict == "SECRET" and (m.features or {}).get("rule") not in ("private_key",):
                     _set(m, "SAFE", "propagation")
             continue
+        secret_files = {m.file for m in members if _confirmed(m)}
+        flip = env("GATEWAY_PROP_FLIP", "file")          # all | strong | cred | file | none: a rule verdict in another file stands
         if _specific(v):
             specific.add(v)
             for m in members:
-                if m.verdict != "SECRET":
+                if m.verdict != "SECRET" and (flip == "all" or m.file in secret_files
+                                              or (flip == "strong" and _strong_specific(v))
+                                              or (flip == "cred" and _cred_context(m))):
                     _set(m, "SECRET", "propagation")
-        else:
-            secret_files = {m.file for m in members if _confirmed(m)}
+        elif flip != "none":
             for m in members:
-                if m.verdict != "SECRET" and (m.file in secret_files or _cred_context(m)):
+                if m.verdict != "SECRET" and (m.file in secret_files or (_cred_context(m) and flip != "file")):
                     _set(m, "SECRET", "propagation")
     return specific
 
@@ -257,7 +265,26 @@ def _text_occurrences(values: dict[str, Candidate], files: dict[str, FileInfo],
     return out
 
 
-def _spans_for(c: Candidate, files: dict[str, FileInfo]) -> list[MaskSpan]:
+_SSH_CMD = re.compile(r"(?:^|[\s;&|(`$])(?:ssh|scp|sftp|rsync|mosh|ssh-copy-id)\s[^;&|]*$")
+_REMOTE_PATH = re.compile(r":(?!//)[/~.\w]")
+
+
+def _ssh_remote(fi: FileInfo, s: int, e: int, v: str) -> bool:
+    """``login@host:path`` or the target of an ssh-like command: the address part is a host."""
+    at = v.rfind("@")
+    if at <= 0 or not F.RE_HOSTNAME.match(v[at + 1:]) or not re.fullmatch(r"[A-Za-z0-9._-]+", v[:at]):
+        return False
+    if _REMOTE_PATH.match(fi.text, e):
+        return True
+    ls = fi.text.rfind("\n", 0, s) + 1
+    return bool(_SSH_CMD.search(fi.text[max(ls, s - 200):s]))
+
+
+def _spans_for(c: Candidate, files: dict[str, FileInfo], confirmed: bool | None = None) -> list[MaskSpan]:
+    """MaskSpans of one SECRET candidate. ``confirmed`` (default: the candidate has a real verdict, not a
+    fail-closed one) limits where audit A6 may repeat an uncertain mask."""
+    if confirmed is None:
+        confirmed = _confirmed(c)
     fi = files.get(c.file)
     s, e, v = c.start, c.end, c.value
     if fi is not None and fi.text[s:e] != v:
@@ -274,6 +301,10 @@ def _spans_for(c: Candidate, files: dict[str, FileInfo]) -> list[MaskSpan]:
         m = F.RE_HOST_IN.search(v)
         if m:
             narrow = [(m.start(), m.end(), "host")]
+    if not narrow and kind == "email" and fi is not None and _ssh_remote(fi, s, e, v):
+        narrow = [(v.rindex("@") + 1, len(v), "host")]      # login@host:path names a host, not a mailbox
+        if c.features is not None:
+            c.features["narrow"] = narrow                   # keeps the full text out of value propagation
     if not narrow and kind in ("ip", "cidr"):
         m = re.match(r"\[?([0-9a-fA-F:.]+(?:/\d{1,3})?)", v)
         if m and m.group(1) != v:
@@ -288,12 +319,14 @@ def _spans_for(c: Candidate, files: dict[str, FileInfo]) -> list[MaskSpan]:
             if 0 <= rs < re_ <= len(v):
                 spans.append(MaskSpan(file=c.file, start=s + rs, end=s + re_, value=v[rs:re_],
                                       kind=k if k in ("host", "ip", "url_cred") else c.kind, encoding="",
-                                      decoded="", quote=c.quote, raw=c.raw, syntax_role="url_part"))
+                                      decoded="", quote=c.quote, raw=c.raw, syntax_role="url_part",
+                                      confirmed=confirmed))
         return spans
     kind_out = kind if kind in ("credential", "token", "private_key", "url_cred", "ip", "cidr", "host", "email",
                                 "phone", "iban", "address", "person", "generic") else c.kind
     return [MaskSpan(file=c.file, start=s, end=e, value=v, kind=kind_out, encoding=c.encoding,
-                     decoded=c.decoded, quote=c.quote, raw=c.raw, syntax_role=c.syntax_role)]
+                     decoded=c.decoded, quote=c.quote, raw=c.raw, syntax_role=c.syntax_role,
+                     confirmed=confirmed)]
 
 
 def _extras(extras, files: dict[str, FileInfo], profile: RepoProfile, taken: set) -> list[tuple[Candidate, list]]:
@@ -342,27 +375,38 @@ def _extras(extras, files: dict[str, FileInfo], profile: RepoProfile, taken: set
 # public API
 # ----------------------------------------------------------------------------------------------------------
 
+def emergency_spans(cands: list[Candidate], files: dict[str, FileInfo]) -> list[MaskSpan]:
+    """Fail-closed spans without the decision steps: every tier S / H (or unclassified / SECRET) candidate.
+    Only rule-decided (tier S) candidates count as confirmed. Never raises."""
+    out = []
+    for c in cands or []:
+        try:
+            if c.tier in ("S", "H") or c.verdict == "SECRET" or not c.tier:
+                out += _spans_for(c, files, confirmed=c.tier == "S" or _confirmed(c))
+        except Exception:  # noqa: BLE001
+            continue
+    return out
+
+
 def finalize(cands: list[Candidate], clusters: list[Cluster], verdicts: dict[str, str],
-             extras: list[tuple[str, int, str]], files: dict[str, FileInfo], profile: RepoProfile) -> list[MaskSpan]:
+             extras: list[tuple[str, int, str]], files: dict[str, FileInfo], profile: RepoProfile,
+             status: dict | None = None) -> list[MaskSpan]:
+    """``status`` (optional) gets ``degraded=True`` when the emergency path had to be used."""
     try:
         return _finalize(cands, clusters or [], verdicts or {}, extras or [], files, profile)
     except Exception as exc:  # noqa: BLE001
         log(f"finalize failed ({type(exc).__name__}); masking every tier S/H candidate", "warn")
-        out = []
-        for c in cands:
-            if c.tier in ("S", "H") or c.verdict == "SECRET" or not c.tier:
-                try:
-                    out += _spans_for(c, files)
-                except Exception:  # noqa: BLE001
-                    continue
-        return out
+        if status is not None:
+            status["degraded"] = True
+        return emergency_spans(cands, files)
 
 
 def _finalize(cands, clusters, verdicts, extras, files, profile) -> list[MaskSpan]:
     mode = env("GATEWAY_UNASKED", "mask").strip().lower() or "mask"
     by_id = {c.id: c for c in cands}
     _apply_clusters(by_id, clusters, verdicts)
-    _pii_linkage(cands)
+    if env("GATEWAY_PROP_PII", "on") != "off":
+        _pii_linkage(cands)
     unasked = 0
     for c in cands:
         if c.verdict in ("SECRET", "SAFE"):
@@ -377,7 +421,8 @@ def _finalize(cands, clusters, verdicts, extras, files, profile) -> list[MaskSpa
             v, src = _unasked_verdict(c, mode)
             _set(c, v, src)
             unasked += 1
-    _groups(cands)
+    if env("GATEWAY_PROP_GROUPS", "on") != "off":
+        _groups(cands)
     specific = _value_conflicts(cands)
 
     spans: list[MaskSpan] = []
@@ -411,10 +456,23 @@ def _finalize(cands, clusters, verdicts, extras, files, profile) -> list[MaskSpa
     for c in cands:
         intervals[c.file].append((c.start, c.end))
     prop = 0
-    for sp in _text_occurrences(prop_src, files, intervals):
+    text_mode = env("GATEWAY_PROP_TEXT", "strong")       # all | strong | file | none: other files only for long random values
+    files_of: dict[str, set] = defaultdict(set)
+    for c in cands:
+        if _confirmed(c):
+            files_of[c.value].add(c.file)
+            if c.encoding and c.decoded:
+                files_of[c.decoded].add(c.file)
+    safe_at = {(c.file, c.start, c.end) for c in cands if c.verdict == "SAFE"}
+    for sp in ([] if text_mode == "none" else _text_occurrences(prop_src, files, intervals)):
         key = (sp.file, sp.start, sp.end)
         if key in taken:
             continue
+        if sp.file not in files_of.get(sp.value, ()):
+            if not (text_mode == "all" or (text_mode == "strong" and _strong_specific(sp.value))):
+                continue
+            if text_mode != "all" and key in safe_at:
+                continue                      # a rule looked at exactly this occurrence and kept it
         taken.add(key)
         spans.append(sp)
         prop += 1

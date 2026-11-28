@@ -197,8 +197,11 @@ SECRET_CASES = [
     ("auth_header", "t.py", f'h = {{"Authorization": "Basic {b64("ops:Zx8!kq2Lm")}"}}\n', b64("ops:Zx8!kq2Lm"),
      "generic", ("G1",), "string_literal", "Authorization"),
     # internal hosts
-    ("int_host", "c.yaml", "db_host: orders-db.svc.cluster.local\n", "orders-db.svc.cluster.local", "host",
+    # a Kubernetes service name in deployment config: grey (no such name was labelled on the tuning folds)
+    ("int_host_grey", "c.yaml", "db_host: orders-db.svc.cluster.local\n", "orders-db.svc.cluster.local", "host",
      ("G10",), "config_value", "db_host"),
+    ("int_host", "c.yaml", "db_host: billing-db.int.ostwind-intern.net\n", "billing-db.int.ostwind-intern.net",
+     "host", ("G10",), "config_value", "db_host"),
     ("int_host", "c.yaml", "vault: vault.prod.internal\n", "vault.prod.internal", "host", ("G10",), "config_value",
      "vault"),
     ("int_host", "c.py", 'CACHE = "sessions.ab12cd.ng.0001.euc1.cache.amazonaws.com"\n',
@@ -240,7 +243,8 @@ def _secret_case(case):
     if "{IBAN}" in text:
         val = iban("DE", "430500001234567890")
         text, value = text.replace("{IBAN}", val), val
-    fmt = {"md": "markdown", "csv": "csv", "yaml": "yaml", "pem": "text", "http": "http"}.get(
+    fmt = {"md": "markdown", "csv": "csv", "yaml": "yaml", "pem": "text", "http": "http", "conf": "conf",
+           "tf": "hcl", "toml": "toml", "env": "env", "ini": "ini", "properties": "properties"}.get(
         rel.rsplit(".", 1)[-1], "code")
     fi = make_file(rel, text, fmt=fmt)
     return fi, cand(fi, value, kind=kind, gens=gens, role=role, ident=ident)

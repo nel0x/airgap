@@ -147,7 +147,17 @@ def _url_hosts(text: str, out: dict, covered: list) -> None:
             else:
                 hostport = part
             pos += len(part) + 1
-            if not hostport or hostport[0] == "[":
+            if hostport[:1] == "[":                    # bracketed IPv6 literal: the span is the address only
+                rb = hostport.find("]")
+                if rb > 2:
+                    addr = hostport[1:rb].split("%", 1)[0]
+                    try:
+                        ipaddress.IPv6Address(addr)
+                    except ValueError:
+                        continue
+                    out[(host_start + 1, host_start + 1 + len(addr))] = "ip"
+                continue
+            if not hostport:
                 continue
             name = hostport.split(":", 1)[0]
             if not name or _is_ipv4_text(name):
@@ -267,11 +277,34 @@ def make_candidate(fi: FileInfo, tok: Token, s: int, e: int, kind: str, gen: str
         line_text=fi.line_text(line)[:2000] if fi.line_starts else "", quote=tok.quote, raw=tok.raw)
 
 
+def _shell_gaps(text: str, tokens: list[Token]):
+    """Line pieces of at least 4 chars that lie outside every lexer token (unquoted shell words)."""
+    from . import TokIndex
+    n = len(text)
+    for a, b in TokIndex(tokens).gaps(0, n):
+        pos = a
+        while pos < b:
+            nl = text.find("\n", pos, b)
+            e = b if nl < 0 else nl
+            if e - pos >= 4:
+                yield pos, e
+            pos = e + 1
+
+
 def generate(fi: FileInfo, tokens: list[Token]) -> list[Candidate]:
     if fi.binary or fi.restricted:
         return []
     cands: dict[tuple[int, int, str], Candidate] = {}
     text = fi.text
+    if fi.fmt == "shell":
+        # command words outside quotes, comments and assignments: hosts of ssh/scp/rsync/curl arguments
+        for a, b in _shell_gaps(text, tokens):
+            for s, e, kind in _scan(text[a:b]):
+                key = (a + s, a + e, kind)
+                if key not in cands:
+                    c = make_candidate(fi, Token(a, b, "config_value"), a + s, a + e, kind, "G10")
+                    c.syntax_role = "cli_arg"
+                    cands[key] = c
     for tok in tokens:
         if tok.end - tok.start < 4:
             continue

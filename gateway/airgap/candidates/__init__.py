@@ -9,7 +9,8 @@ Sub-modules (each optional: a missing or failing module contributes nothing):
   net      G10              ``generate(fi, tokens)`` and ``scan_plain(text)``
   pii      G11              ``generate(fi, tokens)`` and ``scan_plain(text)``
 
-For ``fi.restricted`` only cred runs, and cred itself limits to G2, windowed G5 and G12.
+For ``fi.restricted`` (whole file over 5 MB) only cred runs, and cred itself limits to G2, windowed G5 and G12.
+The same reduced treatment applies to each line longer than 20000 chars of an otherwise normal file.
 
 Shared helpers used by cred / encoded live here (no top-level import of a sub-module, so importing a
 sub-module directly works too).
@@ -22,6 +23,7 @@ import inspect
 import re
 import time
 
+from .. import filetypes
 from ..model import Candidate, FileInfo, Token
 from ..util import entropy, env_float, log
 
@@ -60,20 +62,55 @@ class Watch:
 # ---------------------------------------------------------------------------------------------- token index
 
 class TokIndex:
-    """Sorted lexer tokens with containment lookups (tokens are assumed not to overlap)."""
+    """Sorted lexer tokens with containment lookups. Tokens may be nested (a JSON text inside a config scalar:
+    the whole scalar is one token and each leaf of it another); lookups return the innermost token."""
 
     def __init__(self, tokens: list[Token]):
         self.toks = sorted((t for t in tokens if t.end > t.start), key=lambda t: (t.start, -t.end))
         self.starts = [t.start for t in self.toks]
+        self.parent: list[int] = []
+        self.nested = False
+        stack: list[int] = []
+        for i, t in enumerate(self.toks):
+            while stack and self.toks[stack[-1]].end <= t.start:
+                stack.pop()
+            if stack and self.toks[stack[-1]].end >= t.end:
+                self.parent.append(stack[-1])
+                self.nested = True
+            else:
+                self.parent.append(-1)
+            stack.append(i)
 
     def containing(self, s: int, e: int) -> Token | None:
         i = bisect.bisect_right(self.starts, s) - 1
-        for j in (i, i - 1):
-            if 0 <= j < len(self.toks):
-                t = self.toks[j]
-                if t.start <= s and e <= t.end:
-                    return t
+        if not self.nested:
+            for j in (i, i - 1):
+                if 0 <= j < len(self.toks):
+                    t = self.toks[j]
+                    if t.start <= s and e <= t.end:
+                        return t
+            return None
+        j = i
+        while j >= 0:
+            t = self.toks[j]
+            if t.start <= s and e <= t.end:
+                return t
+            j = self.parent[j]
         return None
+
+    def ancestors(self, tok: Token) -> list[Token]:
+        """Tokens that contain ``tok`` (outermost last); empty for a flat token index."""
+        if not self.nested:
+            return []
+        i = bisect.bisect_left(self.starts, tok.start)
+        while i < len(self.toks) and self.toks[i] is not tok:
+            i += 1
+        out = []
+        j = self.parent[i] if i < len(self.toks) else -1
+        while j >= 0:
+            out.append(self.toks[j])
+            j = self.parent[j]
+        return out
 
     def at(self, pos: int) -> Token | None:
         return self.containing(pos, pos + 1)
@@ -240,7 +277,8 @@ def fallback_tokens(fi: FileInfo) -> list[Token]:
             continue
         if fi.fmt in _FB_PROSE_FMTS:
             ls = len(line) - len(line.lstrip())
-            out.append(Token(s + ls, e, "prose"))
+            if s + ls < e:
+                out.append(Token(s + ls, e, "prose"))
             continue
         if fi.fmt in _FB_KV_FMTS:
             m = _FB_KV.match(line)
@@ -300,6 +338,14 @@ def _run(name: str, mod, fi: FileInfo, tokens: list[Token], idx: TokIndex, budge
     return fn(fi, tokens, **kw) or []
 
 
+def _in_spans(spans: list[tuple[int, int]], starts: list[int], s: int, e: int) -> bool:
+    """True when [s, e) overlaps one of the sorted, disjoint ``spans``."""
+    i = bisect.bisect_right(starts, s) - 1
+    if i >= 0 and spans[i][1] > s:
+        return True
+    return i + 1 < len(spans) and spans[i + 1][0] < e
+
+
 def _coerce(items, fi: FileInfo, name: str) -> list[Candidate]:
     gen = {"net": "G10", "pii": "G11"}.get(name, "G5")
     out = []
@@ -312,22 +358,11 @@ def _coerce(items, fi: FileInfo, name: str) -> list[Candidate]:
     return out
 
 
-def generate(fi: FileInfo, tokens: list[Token]) -> list[Candidate]:
-    """All candidates of one file: deduplicated by span, fields of spec 5.2 filled, sorted by span."""
-    if fi.binary or not fi.text:
-        return []
-    n = len(fi.text)
-    toks = [t for t in (tokens or []) if 0 <= t.start < t.end <= n]
-    if not toks and not fi.restricted:
-        try:
-            toks = fallback_tokens(fi)
-        except Exception as exc:  # noqa: BLE001
-            log(f"fallback lexer {fi.rel}: {type(exc).__name__}", "warn")
-            toks = []
-    idx = TokIndex(toks)
-    budget = env_float("GATEWAY_GEN_S", 4.0)
-    raw: list[Candidate] = []
+def _run_modules(fi: FileInfo, toks: list[Token], idx: TokIndex, budget: float, raw: list[Candidate],
+                 only: str | None = None) -> None:
     for name in _SUBMODULES:
+        if only is not None and name != only:
+            continue
         if fi.restricted and name != "cred":
             continue
         mod = _load(name)
@@ -341,6 +376,48 @@ def generate(fi: FileInfo, tokens: list[Token]) -> list[Candidate]:
         dt = time.monotonic() - t0
         if dt > budget:
             log(f"candidates.{name} slow on {fi.rel}: {dt:.1f}s", "warn")
+
+
+def generate(fi: FileInfo, tokens: list[Token]) -> list[Candidate]:
+    """All candidates of one file: deduplicated by span, fields of spec 5.2 filled, sorted by span.
+
+    Lines longer than ``filetypes.RESTRICT_LINE`` get the reduced treatment only (cred: G2, windowed G5, G12);
+    every other line is scanned by every generator on an offset-preserving view with those lines blanked."""
+    if fi.binary or not fi.text:
+        return []
+    n = len(fi.text)
+    toks = [t for t in (tokens or []) if 0 <= t.start < t.end <= n]
+    longs: list[tuple[int, int]] = []
+    if not fi.restricted:
+        try:
+            longs = filetypes.long_line_spans(fi)
+        except Exception as exc:  # noqa: BLE001
+            log(f"long lines {fi.rel}: {type(exc).__name__}", "warn")
+    view = fi
+    if longs:
+        try:
+            view = filetypes.view_without_long(fi, longs)
+            starts = [a for a, _ in longs]
+            toks = [t for t in toks if not _in_spans(longs, starts, t.start, t.end)]
+        except Exception as exc:  # noqa: BLE001
+            log(f"long-line view {fi.rel}: {type(exc).__name__}", "warn")
+            view, longs = fi, []
+    if not toks and not fi.restricted:
+        try:
+            toks = fallback_tokens(view)
+        except Exception as exc:  # noqa: BLE001
+            log(f"fallback lexer {fi.rel}: {type(exc).__name__}", "warn")
+            toks = []
+    idx = TokIndex(toks)
+    budget = env_float("GATEWAY_GEN_S", 4.0)
+    raw: list[Candidate] = []
+    _run_modules(view, toks, idx, budget, raw)
+    if longs:
+        try:
+            lv = filetypes.view_only_long(fi, longs)
+            _run_modules(lv, [], TokIndex([]), budget, raw, only="cred")
+        except Exception as exc:  # noqa: BLE001
+            log(f"long-line scan {fi.rel}: {type(exc).__name__}", "warn")
     return finalize(fi, raw, idx)
 
 
@@ -380,6 +457,11 @@ def finalize(fi: FileInfo, raw: list[Candidate], idx: TokIndex) -> list[Candidat
         if e <= s:
             continue
         key = (s, e)
+        if tok is not None and idx.nested and tok.identifier:
+            # a generator that scanned the outer token of a nested JSON text reports the outer key: use the leaf's
+            if c.identifier and c.identifier.lower() != tok.identifier.lower() and any(
+                    a.identifier.lower() == c.identifier.lower() for a in idx.ancestors(tok)):
+                c.identifier, c.key_path = tok.identifier, tok.key_path
         role = c.syntax_role if c.syntax_role in ("url_part", "cli_arg") else ""
         if tok is not None:
             role = role or tok.role

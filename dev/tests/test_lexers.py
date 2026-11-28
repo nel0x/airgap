@@ -392,6 +392,8 @@ def test_csv():
 # ------------------------------------------------------------------ robustness
 def test_restricted_and_binary_return_empty():
     fi = mk("a.py", 'x = "' + "a" * 30000 + '"\n')
+    assert not fi.restricted and lexers.lex(fi) == []     # the over-long line itself is not lexed
+    fi = mk("a.py", "x = 1\n" * 900_000)
     assert fi.restricted and lexers.lex(fi) == []
     fi = mk("a.py", 'x = "abc"\n')
     fi.binary = True
@@ -431,12 +433,11 @@ def test_random_bytes_fuzz(seed):
 
 # ------------------------------------------------------------------ performance
 def test_large_json_fast():
-    items = ",".join('{"id": %d, "name": "user%d", "token": "tk%08d", "tags": ["a%d", "b%d"]}' % (i, i, i, i, i)
-                     for i in range(45000))
-    src = "[" + items + "]"
+    items = ",\n".join('{"id": %d, "name": "user%d", "token": "tk%08d", "tags": ["a%d", "b%d"]}' % (i, i, i, i, i)
+                       for i in range(45000))
+    src = "[\n" + items + "\n]"
     fi = mk("big.json", src)
-    assert len(src) > 3_000_000 and not fi.restricted or fi.restricted
-    fi.restricted = False
+    assert len(src) > 3_000_000 and not fi.restricted
     t0 = time.time()
     toks = lexers.lex(fi)
     assert time.time() - t0 < 10
@@ -457,8 +458,8 @@ def test_large_python_fast():
 def test_long_line_unrestricted_does_not_go_quadratic():
     src = "var a=" + ";".join('f("k%d","v%d")' % (i, i) for i in range(30000)) + ";\n"
     fi = mk("m.js", src)
-    fi.restricted = False
+    assert not fi.restricted
     t0 = time.time()
-    toks = lexers.lex(fi)
+    toks = lexers._dispatch(fi)
     assert time.time() - t0 < 5
     assert len(toks) == 60000

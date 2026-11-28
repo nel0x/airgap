@@ -300,7 +300,8 @@ RE_REL_PATH = re.compile(r"[\w.-]+(?:/[\w.-]+){2,}/?\Z")
 RE_PW_HASH = re.compile(r"\$(?:2[abxy]?|argon2(?:id|i|d)|scrypt|pbkdf2(?:-sha\d+)?|[156]|sha(?:256|512)?"
                         r"|apr1|y|7|gy|md5)\$|pbkdf2_sha\d+\$|bcrypt\$|\{(?:SSHA|SHA|SMD5|MD5|CRYPT|PBKDF2"
                         r"|SSHA256|SSHA512)\}", re.I)
-RE_ENCRYPTED = re.compile(r"\{AQAAAB|\$ANSIBLE_VAULT;|ENC\[[A-Z0-9_]+,|^enc:|^vault:v\d+:|^ENC\(", re.I)
+RE_ENCRYPTED = re.compile(r"\{AQAAAB|\$ANSIBLE_VAULT;|ENC\[[A-Z0-9_]+,|^enc:|^vault:v\d+:|^ENC\("
+                          r"|^k[1-4]\.(?:seal|local-wrap|secret-wrap|local-pw|secret-pw)\.", re.I)
 RE_HASH_PREFIX = re.compile(r"(?:sha(?:1|224|256|384|512)|md5)[-:=]", re.I)
 RE_SSH_PUBKEY = re.compile(r"(?:ssh-(?:rsa|dss|ed25519|ed448)|ecdsa-sha2-nistp\d+|sk-ssh-ed25519@openssh\.com)"
                            r"\s*$")
@@ -381,14 +382,23 @@ def is_sequence(s: str) -> bool:
     d = [ord(s[i + 1]) - ord(s[i]) for i in range(min(n, 256) - 1)]
     if sum(1 for x in d if x in (1, -1)) >= 0.8 * len(d) and len(set(d)) <= 3:
         return True
+    if n >= 16 and max(d.count(1), d.count(-1)) >= 0.85 * len(d):
+        return True                      # an alphabet listing: A..Z a..z 0..9 +/
     if n >= 8 and n % 2 == 0 and all(c in "0123456789abcdefABCDEF" for c in s[:256]):
         try:
             b = bytes.fromhex(s[:256])
         except ValueError:
             return False
-        steps = [b[i + 1] - b[i] for i in range(len(b) - 1)]
-        if steps and sum(1 for x in steps if x in (1, -1, 0)) >= 0.9 * len(steps) and len(set(steps)) <= 2:
+        steps = [(b[i + 1] - b[i]) % 256 for i in range(len(b) - 1)]
+        if steps and sum(1 for x in steps if x in (1, 255, 0)) >= 0.9 * len(steps) and len(set(steps)) <= 2:
             return True
+        if len(steps) >= 7 and max(steps.count(x) for x in set(steps)) >= 0.9 * len(steps):
+            return True                  # 112233445566778899aabbcc...: bytes with a constant step
+        run = 0
+        while run < len(steps) and steps[run] == 1:
+            run += 1
+        if run >= 15 and run >= 0.4 * len(steps):
+            return True                  # 000102...0f followed by more bytes: a test-vector key, not a secret
     return False
 
 

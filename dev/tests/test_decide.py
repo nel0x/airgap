@@ -7,12 +7,12 @@ from airgap import cluster, decide
 from airgap.model import Candidate, Cluster, RepoProfile
 from test_rules_util import cand, classify, make_file, masked_values
 
-GREY = 'blob = "Xk29vLq7Rt3mWz8pNc4b"\n'          # neutral identifier + random value -> tier H
+GREY = 'blob = "Xk29vLq7.Rt3m_Wz8pNc4b"\n'          # neutral identifier + random value -> tier H
 
 
 def _grey():
     fi = make_file("g.py", GREY)
-    return fi, cand(fi, "Xk29vLq7Rt3mWz8pNc4b", gens=("G1", "G5"), ident="blob")
+    return fi, cand(fi, "Xk29vLq7.Rt3m_Wz8pNc4b", gens=("G1", "G5"), ident="blob")
 
 
 def test_grey_candidate_is_tier_h():
@@ -24,7 +24,7 @@ def test_grey_candidate_is_tier_h():
 def test_fail_closed_without_verdict(monkeypatch):
     monkeypatch.delenv("GATEWAY_UNASKED", raising=False)
     fi, c = _grey()
-    assert masked_values([c], [fi]) == {"Xk29vLq7Rt3mWz8pNc4b"}
+    assert masked_values([c], [fi]) == {"Xk29vLq7.Rt3m_Wz8pNc4b"}
     assert c.verdict_source == "fail_closed"
 
 
@@ -43,8 +43,8 @@ def test_cluster_missing_from_clusters_list_still_fails_closed(monkeypatch):
 
 
 def test_cluster_verdict_applies_to_all_members():
-    fi = make_file("t.py", "".join(f'blob{i} = "Xk29vLq7Rt3mWz8pNc{i:02d}"\n' for i in range(6)))
-    cs = [cand(fi, f"Xk29vLq7Rt3mWz8pNc{i:02d}", gens=("G1", "G5"), ident=f"blob{i}") for i in range(6)]
+    fi = make_file("t.py", "".join(f'blob{i} = "Xk29vLq7.Rt3m_Wz8pNc{i:02d}"\n' for i in range(6)))
+    cs = [cand(fi, f"Xk29vLq7.Rt3m_Wz8pNc{i:02d}", gens=("G1", "G5"), ident=f"blob{i}") for i in range(6)]
     classify(cs, [fi])
     clusters = cluster.build([c for c in cs if c.tier == "H"], {fi.rel: fi})
     assert len(clusters) == 1 and len(clusters[0].representatives) == 3
@@ -121,7 +121,7 @@ def test_value_propagation_to_docs_but_not_into_code():
 
 def test_fail_closed_values_are_not_propagated():
     fi, c = _grey()
-    other = make_file("notes.md", "see Xk29vLq7Rt3mWz8pNc4b\n", fmt="markdown")
+    other = make_file("notes.md", "see Xk29vLq7.Rt3m_Wz8pNc4b\n", fmt="markdown")
     classify([c], [fi, other])
     spans = decide.finalize([c], [], {}, [], {fi.rel: fi, other.rel: other}, RepoProfile())
     assert {s.file for s in spans} == {"g.py"}
@@ -153,6 +153,20 @@ def test_conflict_placeholder_wins():
 
 
 def test_conflict_otherwise_secret_wins():
+    """Same file: the confirmed secret wins over a rule that kept another occurrence of the value."""
+    secret = "Lw9xQ2mZ7kRt4Vp8"
+    a = make_file("a.py", f'password = "{secret}"\nlabel = "{secret}"\n')
+    ca = cand(a, secret, kind="credential", gens=("G1", "G3"), ident="password")
+    cb = cand(a, secret, gens=("G1",), ident="label", nth=1)
+    classify([ca, cb], [a])
+    cb.tier, cb.verdict, cb.verdict_source = "N", "SAFE", "rule"
+    spans = decide.finalize([ca, cb], [], {}, [], {a.rel: a}, RepoProfile())
+    assert {s.start for s in spans} == {ca.start, cb.start}
+
+
+def test_rule_verdict_in_another_file_stands():
+    """Another file: a candidate the rules kept is not flipped by a secret elsewhere (measured on dev:
+    cross-file flips caught no additional secret and damaged decoys)."""
     secret = "Lw9xQ2mZ7kRt4Vp8"
     a = make_file("a.py", f'password = "{secret}"\n')
     b = make_file("b.py", f'label = "{secret}"\n')
@@ -161,7 +175,7 @@ def test_conflict_otherwise_secret_wins():
     classify([ca, cb], [a, b])
     cb.tier, cb.verdict, cb.verdict_source = "N", "SAFE", "rule"
     spans = decide.finalize([ca, cb], [], {}, [], {a.rel: a, b.rel: b}, RepoProfile())
-    assert {s.file for s in spans} == {"a.py", "b.py"}
+    assert {s.file for s in spans} == {"a.py"}
 
 
 def test_mellum_extras_only_verbatim_and_not_hard_safe():
@@ -209,11 +223,11 @@ def test_finalize_survives_internal_errors(monkeypatch):
 # ------------------------------------------------------------------------------------------------- clustering
 
 def test_every_hard_candidate_in_exactly_one_cluster_sorted_by_priority():
-    a = make_file("a.py", "".join(f'item{i} = "Rk{i:02d}vLq7Xt3mWz8pNc4b"\n' for i in range(5)))
-    b = make_file("b.yaml", "vendor_blob: Qp7Zx2Lm9Kt4Wv8Rn3Bc\nother: 9Zq7Wm3Kp1Xv5Ln8Rt2YbHcd\n", fmt="yaml")
-    cs = [cand(a, f"Rk{i:02d}vLq7Xt3mWz8pNc4b", gens=("G1", "G5"), ident=f"item{i}") for i in range(5)]
-    cs += [cand(b, "Qp7Zx2Lm9Kt4Wv8Rn3Bc", gens=("G1", "G5"), role="config_value", ident="vendor_blob"),
-           cand(b, "9Zq7Wm3Kp1Xv5Ln8Rt2YbHcd", gens=("G1", "G5"), role="config_value", ident="other")]
+    a = make_file("a.py", "".join(f'item{i} = "Rk{i:02d}vLq7.Xt3m_Wz8pNc4b"\n' for i in range(5)))
+    b = make_file("b.yaml", "vendor_blob: Qp7Zx2Lm.9Kt4_Wv8Rn3Bc\nother: 9Zq7Wm3K.p1Xv5_Ln8Rt2YbHcd\n", fmt="yaml")
+    cs = [cand(a, f"Rk{i:02d}vLq7.Xt3m_Wz8pNc4b", gens=("G1", "G5"), ident=f"item{i}") for i in range(5)]
+    cs += [cand(b, "Qp7Zx2Lm.9Kt4_Wv8Rn3Bc", gens=("G1", "G5"), role="config_value", ident="vendor_blob"),
+           cand(b, "9Zq7Wm3K.p1Xv5_Ln8Rt2YbHcd", gens=("G1", "G5"), role="config_value", ident="other")]
     classify(cs, [a, b])
     hard = [c for c in cs if c.tier == "H"]
     assert len(hard) == len(cs)
@@ -229,8 +243,8 @@ def test_every_hard_candidate_in_exactly_one_cluster_sorted_by_priority():
 
 
 def test_mixed_value_forms_split_clusters():
-    fi = make_file("m.py", 'k = "Rk29vLq7Xt3mWz8pNc4b"\nk = "4c1e8a2f9b07d36e5a4c8b1f2e9d07a6"\n')
-    a = cand(fi, "Rk29vLq7Xt3mWz8pNc4b", ident="k")
+    fi = make_file("m.py", 'k = "Rk29vLq7.Xt3m_Wz8pNc4b"\nk = "4c1e8a2f9b07d36e5a4c8b1f2e9d07a6"\n')
+    a = cand(fi, "Rk29vLq7.Xt3m_Wz8pNc4b", ident="k")
     b = cand(fi, "4c1e8a2f9b07d36e5a4c8b1f2e9d07a6", ident="k")
     a.id, b.id = 0, 1
     a.tier = b.tier = "H"

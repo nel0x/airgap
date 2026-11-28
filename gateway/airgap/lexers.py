@@ -7,10 +7,11 @@ generic lexer, and a final validation pass drops any token that would violate th
 from __future__ import annotations
 
 import bisect
+import json
 import re
 from functools import lru_cache
 
-from .filetypes import prose_like
+from .filetypes import long_line_spans, prose_like, view_without_long
 from .model import FileInfo, Token
 from .util import log
 
@@ -961,8 +962,80 @@ def lex_prose(text: str, out: list, markdown: bool = True) -> None:
 _JSON_TOK = re.compile(r'"(?:[^"\\\r\n]+|\\.)*"?|//[^\r\n]*|/\*|[{}\[\],:]|[^\s"{}\[\],:/]+|/')
 
 
+NEST_MAX = 16384          # longest decoded JSON text recognised inside a string / config scalar
+_NEST_DEPTH = 2
+
+
+def _join_kp(outer: str, inner: str) -> str:
+    if not inner:
+        return outer
+    if not outer:
+        return inner
+    return outer + inner if inner[0] == "[" else outer + "." + inner
+
+
+def _nest_tokens(text: str, s: int, e: int, ident: str, kp: str, esc: bool, depth: int = 0,
+                 role: str = "") -> list[Token] | None:
+    """Tokens of a single-line JSON object/array stored as the string content ``text[s:e]`` (quotes excluded).
+
+    ``esc`` = the content is a backslash-escaped string (YAML / env double quotes, a JSON string): only the escapes
+    ``\\"``, ``\\\\`` and ``\\/`` are decoded (anything else -> None) and every child offset is mapped back through
+    the decoded-to-source table, so a child token never starts or ends inside an escape sequence.
+    Returns None unless the decoded text is valid JSON (object or array). The caller emits its own token for the whole
+    string as well, followed by these child tokens (nested inside it, one per leaf, with the leaf's own key)."""
+    try:
+        if depth >= _NEST_DEPTH or e - s < 2 or e - s > 2 * NEST_MAX:
+            return None
+        a, b = text[s], text[e - 1]
+        if not ((a == "{" and b == "}") or (a == "[" and b == "]")):
+            return None
+        pos = wid = None
+        if esc and text.find("\\", s, e) >= 0:
+            chars: list[str] = []
+            pos, wid = [], []
+            i = s
+            while i < e:
+                c = text[i]
+                if c == "\\":
+                    if i + 1 >= e or text[i + 1] not in '"\\/':
+                        return None
+                    chars.append(text[i + 1])
+                    pos.append(i)
+                    wid.append(2)
+                    i += 2
+                else:
+                    chars.append(c)
+                    pos.append(i)
+                    wid.append(1)
+                    i += 1
+            dec = "".join(chars)
+        else:
+            dec = text[s:e]
+        if len(dec) > NEST_MAX or "\n" in dec or "\r" in dec:
+            return None
+        v = json.loads(dec)
+        if not isinstance(v, (dict, list)):
+            return None
+        kids = _lex_json_text(dec, depth + 1)
+        out: list[Token] = []
+        for t in kids:
+            if t.role == "comment":
+                continue
+            if pos is None:
+                ss, se = s + t.start, s + t.end
+            else:
+                ss, se = pos[t.start], pos[t.end - 1] + wid[t.end - 1]
+            out.append(Token(ss, se, role or t.role, t.identifier or ident, _join_kp(kp, t.key_path), t.quote, t.raw, t.group))
+        return out or None
+    except Exception:  # noqa: BLE001 - malformed input keeps the caller's own token
+        return None
+
+
 def lex_json(fi: FileInfo) -> list[Token]:
-    text = fi.text
+    return _lex_json_text(fi.text, 0)
+
+
+def _lex_json_text(text: str, depth: int) -> list[Token]:
     out: list[Token] = []
     stack: list[list] = []   # ['o', key|None, state] | ['a', idx]
     search = _JSON_TOK.search
@@ -983,7 +1056,12 @@ def lex_json(fi: FileInfo) -> list[Token]:
                 top[2] = "c"
                 continue
             if body_e > s + 1:
+                nt = None
+                if text[s + 1] in "{[" and text[body_e - 1] in "}]" and depth < _NEST_DEPTH:
+                    nt = _nest_tokens(text, s + 1, body_e, _json_ident(stack), _json_path(stack), True, depth)
                 out.append(Token(s + 1, body_e, "string_literal", _json_ident(stack), _json_path(stack), '"', False))
+                if nt is not None:      # the whole string stays a token (it may be the secret); leaves are nested in it
+                    out.extend(nt)
             if top is not None and top[0] == "o":
                 top[2] = "n"
             continue
@@ -1130,7 +1208,12 @@ def lex_yaml(fi: FileInfo) -> list[Token]:
         k = m.end()
         if k < le and text[k] == q:
             if k > vs + 1:
+                nt = None
+                if text[vs + 1] in "{[" and text[k - 1] in "}]" and not (q == "'" and text.find("''", vs + 1, k) >= 0):
+                    nt = _nest_tokens(text, vs + 1, k, ident, kp, q == '"', role="config_value")
                 out.append(Token(vs + 1, k, "config_value", ident, kp, q, q == "'"))
+                if nt is not None:
+                    out.extend(nt)
             trail_comment(k + 1, le)
             return
         e = rstrip_end(vs + 1, le)
@@ -1631,7 +1714,13 @@ def lex_kv(fi: FileInfo, flavor: str) -> list[Token]:
                 closed = k >= 0
             if closed:
                 if k > vs + 1:
+                    nt = None
+                    if text[vs + 1] in "{[" and text[k - 1] in "}]":
+                        nt = _nest_tokens(text, vs + 1, k, ident, kp, c == '"' and flavor != "properties",
+                                          role="config_value")
                     out.append(Token(vs + 1, k, "config_value", ident, kp, c, c == "'"))
+                    if nt is not None:
+                        out.extend(nt)
                 if flavor != "properties":
                     _trail_comment(out, text, k + 1, e_all, comment_chars)
                 continue
@@ -1662,8 +1751,13 @@ def lex_kv(fi: FileInfo, flavor: str) -> list[Token]:
         tk = None
         if ve > vs:
             grp = pcont[2] if pcont and flavor == "properties" else ""
+            nt = None
+            if text[vs] in "{[" and text[ve - 1] in "}]" and not grp:
+                nt = _nest_tokens(text, vs, ve, ident, kp, False, role="config_value")
             tk = Token(vs, ve, "config_value", ident, kp, "", False, grp)
             out.append(tk)
+            if nt is not None:
+                out.extend(nt)
         last = (ident, kp, f"k{s}", tk)
     return out
 
@@ -2213,6 +2307,83 @@ def _dispatch(fi: FileInfo) -> list[Token]:
     return _generic_all(fi)
 
 
+# ---------------------------------------------------------------------------------------------
+# key / value pairs embedded in comments, prose and string literals
+# ---------------------------------------------------------------------------------------------
+# A JSON or dict fragment in a comment (``// {"client_id": "..."}``), a log line (``query:{"k":"v"}``), commented
+# out code (``# api_secret = '...'``) or an escaped JSON text inside a code literal (``"{\"k\":\"v\"}"``,
+# ``"k=\"v\""``) carries the name of each value right before it. The format lexer sees one comment / prose /
+# literal token; the quoted values inside it become nested ``string_literal`` tokens that carry their own key,
+# so candidates get the name and the literal role they would have in a code or JSON file.
+_EMB_KEY = r"[A-Za-z_$@][\w$.\-]{0,60}"
+_EMB_PLAIN = re.compile(r"""(?<![\w$@.\-\\])(?:(?P<q>["'])(?P<qk>""" + _EMB_KEY + r""")(?P=q)|(?P<k>""" + _EMB_KEY
+                        + r"""))[ \t]*(?::=|=>|=(?!=)|:(?!:))[ \t]*(?P<vq>["'])""")
+_EMB_ESC = re.compile(r"""(?<![\w$@.\-])(?:\\(?P<q>["'])(?P<qk>""" + _EMB_KEY + r""")\\(?P=q)|(?P<k>""" + _EMB_KEY
+                      + r"""))[ \t]*(?::|=(?!=))[ \t]*\\(?P<vq>["'])""")
+_EMB_MAX = 512
+_EMB_TEXT_ROLES = ("comment", "prose")
+import os as _os  # TEMP measurement toggle
+_EMB_MODES = _os.environ.get("AGD_EMB", "tep")
+
+
+def _emb_scan(text: str, s: int, e: int, esc: bool, own_q: str, out: list, seen: set) -> None:
+    """Quoted values of ``key: "v"`` / ``"key": "v"`` / ``key = 'v'`` pairs in text[s:e]. ``esc``: the quotes are
+    backslash-escaped (``\\"``) because the fragment sits inside a string literal; ``own_q``: the quote of the
+    enclosing literal, which cannot appear unescaped inside it (plain pairs must use the other quote)."""
+    rx = _EMB_ESC if esc else _EMB_PLAIN
+    pos = s
+    while pos < e:
+        m = rx.search(text, pos, e)
+        if m is None:
+            return
+        pos = m.end()
+        vq = m.group("vq")
+        if not esc and vq == own_q:
+            continue
+        vs = m.end()
+        term = "\\" + vq if esc else vq
+        ve = text.find(term, vs, min(e, vs + _EMB_MAX + 1))
+        if ve <= vs:
+            continue
+        val = text[vs:ve]
+        if "\\" in val or any(ch in val for ch in " \t\r\n") or (not esc and vq in val):
+            continue
+        if not esc and ve + 1 < e and (text[ve + 1].isalnum() or text[ve + 1] == "_"):
+            continue                     # 'abc'def: an apostrophe, not a closing quote
+        if (vs, ve) in seen:
+            continue
+        seen.add((vs, ve))
+        out.append(Token(vs, ve, "string_literal", m.group("qk") or m.group("k"), "", vq, False))
+        pos = ve + len(term)
+
+
+def _embedded(out: list[Token], text: str) -> list[Token]:
+    """Add nested tokens for the quoted values of key/value pairs inside comment, prose and literal tokens."""
+    seen = {(t.start, t.end) for t in out}
+    extra: list[Token] = []
+    find = text.find
+    for t in out:
+        s, e = t.start, t.end
+        if e - s < 6:
+            continue
+        role = t.role
+        if role in _EMB_TEXT_ROLES and "t" in _EMB_MODES:
+            if find('"', s, e) < 0 and find("'", s, e) < 0:
+                continue
+            _emb_scan(text, s, e, False, "", extra, seen)
+            if find('\\"', s, e) >= 0 or find("\\'", s, e) >= 0:
+                _emb_scan(text, s, e, True, "", extra, seen)
+        elif role == "string_literal":
+            q = t.quote[:1]
+            if "e" in _EMB_MODES and not t.raw and (find('\\"', s, e) >= 0 or find("\\'", s, e) >= 0):
+                _emb_scan(text, s, e, True, q, extra, seen)
+            if "p" in _EMB_MODES and (find('"', s, e) >= 0 or find("'", s, e) >= 0):
+                _emb_scan(text, s, e, False, q, extra, seen)
+    if extra:
+        out.extend(extra)
+    return out
+
+
 def _finish(out: list[Token], text: str) -> list[Token]:
     n = len(text)
     find = text.find
@@ -2232,6 +2403,12 @@ def lex(fi: FileInfo) -> list[Token]:
     if fi.binary or fi.restricted or not fi.text:
         return []
     try:
+        longs = long_line_spans(fi)
+        if longs:       # over-long lines are blanked: the format lexer sees the other lines at their own offsets
+            fi = view_without_long(fi, longs)
+    except Exception as exc:  # noqa: BLE001
+        log(f"long-line view for {fi.rel}: {type(exc).__name__}", "warn")
+    try:
         out = _dispatch(fi)
     except Exception as exc:  # never raise: fall back to the generic lexer
         log(f"lexer fallback for {fi.rel}: {type(exc).__name__}", "warn")
@@ -2239,4 +2416,8 @@ def lex(fi: FileInfo) -> list[Token]:
             out = _generic_all(fi)
         except Exception:
             out = []
+    try:
+        out = _embedded(out, fi.text)
+    except Exception as exc:  # noqa: BLE001 - the format tokens stay valid without the nested ones
+        log(f"embedded pairs for {fi.rel}: {type(exc).__name__}", "warn")
     return _finish(out, fi.text)

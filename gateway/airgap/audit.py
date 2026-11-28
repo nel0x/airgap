@@ -3,7 +3,8 @@
 Order of work:
   A3  spans.normalize (one line, merged, escape-safe)
   A6  scorer-equivalent leak check: every further occurrence of a masked value (or its decoded form) in the
-      same file is masked too
+      same file is masked too; in code files a value masked only fail-closed is repeated only inside lexer
+      tokens (literals, comments, config values), never in code
   JS  .js/.mjs/.cjs cannot be parsed in the image: spans must sit inside string literal contents or comments
   A7  parse audit for .py/.json/.toml/.yaml/.yml with every span replaced by "0" exactly like the scorer;
       repair: narrow the span to its inner value, last resort drop it (a parse failure costs the whole file's
@@ -11,8 +12,13 @@ Order of work:
       so it is not tried here.
   --  surrogates assigned
   A2/A4/A5  build outputs, simulate restore on every file (binary ones too) with the real matcher and the
-      full mapping: each match must be exactly one placement and vice versa. Repair: redraw, then tag
-      style, then drop the value.
+      full mapping: each match must be exactly one placement and vice versa. Repair per value: redraw, then
+      tag style, then drop the value; per file: tag style for all its values, then give up its masks. Every
+      file that loses masks this way is reported as unprotected (never silently published as success).
+  A10 diff locality: a line diff between input and output must touch masked spans only. A surrogate that
+      happens to share characters with the text next to it lets a diff align across the gap, and the unmasked
+      characters in between then look modified. Repair: redraw the neighbouring surrogate (bounded, accepted
+      only when the simulation stays clean and the number of such lines goes down).
   A8/A9  mapping bijective and JSON round-trip safe.
 A1 (every file written) is enforced by the caller when writing.
 """
@@ -21,6 +27,7 @@ from __future__ import annotations
 import ast
 import bisect
 import dataclasses
+import difflib
 import json
 import re
 import warnings
@@ -31,7 +38,7 @@ from . import io as aio
 from . import spans as spans_mod
 from .model import FileInfo, MaskSpan
 from .restore import Matcher
-from .util import log
+from .util import env, log
 
 try:
     import tomllib
@@ -49,6 +56,7 @@ _STRIP = " \t\"'`,;:()[]{}<>"
 MAX_PARSES_PER_FILE = 120
 MIN_OCC_LEN = 4          # A6 does not chase occurrences of values shorter than this
 WHOLE_TOKEN_BELOW = 8    # shorter values: only occurrences delimited by non-word chars
+A6_LIMIT_ENV = "GATEWAY_A6_LIMIT"   # "0": repeat unconfirmed masks everywhere in code too (ablation switch)
 
 
 def ext_of(rel: str) -> str:
@@ -105,8 +113,39 @@ def _word(c: str) -> bool:
     return c.isalnum() or c == "_"
 
 
-def _a6_expand(spans, by_rel, forbidden) -> int:
+def _token_lookup(fi: FileInfo):
+    """(starts, ends) of the merged lexer token spans of a code file, or None when A6 is not limited there."""
+    if getattr(fi, "fmt", "") != "code" or not getattr(fi, "token_spans", None):
+        return None
+    starts: list[int] = []
+    ends: list[int] = []
+    for a, b in sorted(fi.token_spans):
+        if starts and a < ends[-1]:
+            ends[-1] = max(ends[-1], b)
+        else:
+            starts.append(a)
+            ends.append(b)
+    return starts, ends
+
+
+def _in_token(lookup, i: int, j: int) -> bool:
+    starts, ends = lookup
+    k = bisect.bisect_right(starts, i) - 1
+    return k >= 0 and ends[k] >= j
+
+
+_IDENT = re.compile(r"[A-Za-z_$][A-Za-z0-9_$]*")
+
+
+def _a6_expand(spans, by_rel, forbidden, stats=None) -> int:
+    """Every further occurrence of a masked value (or its decoded form) in the same file is masked too.
+
+    In code files with lexer tokens an ADDITIONAL occurrence of a value that is masked only fail-closed
+    (no confirmed span of it in this file) is masked only inside a literal / comment / config token, never
+    in code (a short value can sit inside a longer identifier). The original spans are never touched."""
     added = 0
+    limit_on = (env(A6_LIMIT_ENV, "1").strip() or "1") != "0"
+    code_mode = env("GATEWAY_A6_CODE", "confirmed")   # confirmed | ident | tokens (experiment switch)
     for rel, lst in spans.items():
         try:
             fi = by_rel[rel]
@@ -114,10 +153,16 @@ def _a6_expand(spans, by_rel, forbidden) -> int:
             starts = [sp.start for sp in lst]
             ends = [sp.end for sp in lst]
             forms: dict[str, MaskSpan] = {}
+            confirmed: set[str] = set()
             for sp in lst:
                 forms.setdefault(sp.value, sp)
+                if getattr(sp, "confirmed", True):
+                    confirmed.add(sp.value)
                 if sp.decoded and "\n" not in sp.decoded and "\r" not in sp.decoded:
                     forms.setdefault(sp.decoded, sp)
+                    if getattr(sp, "confirmed", True):
+                        confirmed.add(sp.decoded)
+            lookup = _token_lookup(fi) if limit_on else None
             budget = 20000
             new = []
             for form, tmpl in forms.items():
@@ -131,8 +176,13 @@ def _a6_expand(spans, by_rel, forbidden) -> int:
                     k = bisect.bisect_right(starts, i) - 1
                     inside = k >= 0 and ends[k] >= j
                     if not inside and (i, j) not in forbidden[rel]:
-                        if L >= WHOLE_TOKEN_BELOW or ((i == 0 or not _word(text[i - 1])) and
-                                                      (j >= len(text) or not _word(text[j]))):
+                        if lookup is not None and not _in_token(lookup, i, j) and (
+                                form not in confirmed or code_mode == "tokens"
+                                or (code_mode == "ident" and _IDENT.fullmatch(form))):
+                            if stats is not None:
+                                stats["a6_limited"] += 1
+                        elif L >= WHOLE_TOKEN_BELOW or ((i == 0 or not _word(text[i - 1])) and
+                                                        (j >= len(text) or not _word(text[j]))):
                             new.append(dataclasses.replace(tmpl, start=i, end=j, value=form, surrogate="",
                                                            encoding="", decoded="", quote="", raw=False))
                     i = text.find(form, i + 1)
@@ -154,6 +204,34 @@ _JS_TOK = re.compile(
 _JS_NUMLIST = re.compile(r"\s*(?:0[xX][0-9A-Fa-f]+|\d+)(?:\s*,\s*(?:0[xX][0-9A-Fa-f]+|\d+))*\s*")
 
 
+def _template_pieces(text: str, a: int, b: int) -> list[tuple[int, int, str]]:
+    """String parts of a template literal's content [a, b): the ``${...}`` substitutions are code, not text
+    (a placeholder there breaks the syntax: ``${obj.0.x}``)."""
+    out = []
+    cur, i = a, a
+    while i < b:
+        ch = text[i]
+        if ch == "\\":
+            i += 2
+            continue
+        if ch == "$" and i + 1 < b and text[i + 1] == "{":
+            if i > cur:
+                out.append((cur, i, "str"))
+            depth, j = 1, i + 2
+            while j < b and depth:
+                if text[j] == "{":
+                    depth += 1
+                elif text[j] == "}":
+                    depth -= 1
+                j += 1
+            cur = i = j
+            continue
+        i += 1
+    if b > cur:
+        out.append((cur, b, "str"))
+    return out
+
+
 def js_regions(text: str) -> list[tuple[int, int, str]]:
     """(start, end, 'str'|'comment') of string-literal contents and comments, one regex-driven pass."""
     out = []
@@ -172,6 +250,8 @@ def js_regions(text: str) -> list[tuple[int, int, str]]:
                 continue
         elif kind in ("lc", "bc"):
             out.append((a, b, "comment"))
+        elif kind == "tq":
+            out += _template_pieces(text, a + 1, b - 1 if b - a >= 2 and text[b - 1] == "`" else b)
         else:
             q = text[a]
             out.append((a + 1, b - 1 if b - a >= 2 and text[b - 1] == q else b, "str"))
@@ -356,14 +436,54 @@ def _simulate(files, spans, factory, used_values):
     return outputs, bad_values, bad_files
 
 
+LOCALITY_MAX_LINE = 2000     # A10 skips longer lines (quadratic diff)
+LOCALITY_ROUNDS = 4
+
+
+def _bleeds(by_rel: dict[str, FileInfo], spans: dict[str, list[MaskSpan]]) -> list[tuple[str, str]]:
+    """A10: (value left of the gap, value right of it) for every diff segment outside all masked spans."""
+    out = []
+    for rel, lst in spans.items():
+        fi = by_rel.get(rel)
+        if fi is None or not lst or not fi.line_starts:
+            continue
+        by_line: dict[int, list[MaskSpan]] = defaultdict(list)
+        for sp in lst:
+            by_line[fi.line_of(sp.start)].append(sp)
+        for line, sps in by_line.items():
+            ls, le = fi.line_span(line)
+            if le - ls > LOCALITY_MAX_LINE:
+                continue
+            a = fi.text[ls:le]
+            parts, cur = [], ls
+            for sp in sps:
+                parts += [fi.text[cur:sp.start], sp.surrogate]
+                cur = sp.end
+            parts.append(fi.text[cur:le])
+            b = "".join(parts)
+            masked = [(sp.start - ls, sp.end - ls) for sp in sps]
+            for op, i1, i2, _j1, _j2 in difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes():
+                if op in ("replace", "delete") and not any(s < i2 and i1 < e for s, e in masked):
+                    left = [sp for sp in sps if sp.end - ls <= i1]
+                    right = [sp for sp in sps if sp.start - ls >= i2]
+                    out.append((left[-1].value if left else "", right[0].value if right else ""))
+    return out
+
+
 def _assign_surrogates(spans, factory):
     for lst in spans.values():
         for sp in lst:
             sp.surrogate = factory.by_value.get(sp.value, "")
 
 
-def apply(files: list[FileInfo], spans_by_file: dict[str, list[MaskSpan]], factory, deadline=None):
-    """-> (output bytes per rel, mapping surrogate -> original). Never raises for a single bad file."""
+def apply(files: list[FileInfo], spans_by_file: dict[str, list[MaskSpan]], factory, deadline=None,
+          report: dict | None = None):
+    """-> (output bytes per rel, mapping surrogate -> original). Never raises for a single bad file.
+
+    A file whose output fails the restore simulation is retried once with every one of its values in tag
+    style; if it still fails, its masks are given up and it is listed in ``report["unprotected"]`` (as is
+    every file that should have masked a value that had to be dropped). The caller decides what an
+    unprotected file means (see cli: default exit 0, GATEWAY_STRICT=1 refuses to publish)."""
     by_rel = {f.rel: f for f in files}
 
     def time_ok(reserve: float) -> bool:
@@ -381,7 +501,7 @@ def apply(files: list[FileInfo], spans_by_file: dict[str, list[MaskSpan]], facto
         if not time_ok(20):
             stats["skipped_repairs"] += 1
             break
-        n6 = _a6_expand(spans, by_rel, forbidden)
+        n6 = _a6_expand(spans, by_rel, forbidden, stats)
         if n6:
             spans = _renormalize(spans, by_rel)
         njs = _js_guard(spans, by_rel, forbidden)
@@ -396,8 +516,18 @@ def apply(files: list[FileInfo], spans_by_file: dict[str, list[MaskSpan]], facto
     spans = {rel: lst for rel, lst in spans.items() if lst}
 
     # ---- surrogates, build, restore simulation
+    intended = {rel: {sp.value for sp in lst} for rel, lst in spans.items()}
+    unprotected: set[str] = set()
+
+    def lose_values(vals) -> None:
+        """Values whose masks are given up: every file that should have masked them is unprotected."""
+        for rel, vs in intended.items():
+            if vs & vals:
+                unprotected.add(rel)
+
     factory.assign(spans)
     strikes: dict[str, int] = defaultdict(int)
+    file_strikes: dict[str, int] = defaultdict(int)
     outputs: dict[str, bytes] = {}
     for _round in range(8):
         used = {sp.value for lst in spans.values() for sp in lst}
@@ -406,9 +536,23 @@ def apply(files: list[FileInfo], spans_by_file: dict[str, list[MaskSpan]], facto
         if not bad_values and not bad_files:
             break
         stats["a4_rounds"] += 1
-        for rel in bad_files:                                  # nothing better known: drop the file's masks
-            stats["a4_file_dropped"] += 1
-            spans.pop(rel, None)
+        for rel in sorted(bad_files):
+            # first failure: every value of the file in tag style; second: the file's masks are given up
+            file_strikes[rel] += 1
+            late = not time_ok(10)
+            retagged = False
+            if file_strikes[rel] == 1 and not late:
+                try:
+                    for v in sorted({sp.value for sp in spans.get(rel, [])}):
+                        factory.tag(v, factory.info[v].kind if v in factory.info else "generic")
+                    retagged = True
+                    stats["a4_file_tagged"] += 1
+                except Exception:  # noqa: BLE001
+                    retagged = False
+            if not retagged:
+                stats["a4_file_dropped"] += 1
+                spans.pop(rel, None)
+                unprotected.add(rel)
         drop = set()
         for v in sorted(bad_values):
             strikes[v] += 1
@@ -424,6 +568,7 @@ def apply(files: list[FileInfo], spans_by_file: dict[str, list[MaskSpan]], facto
                 drop.add(v)
         if drop:
             stats["a4_value_dropped"] += len(drop)
+            lose_values(drop)
             for rel in list(spans):
                 spans[rel] = [sp for sp in spans[rel] if sp.value not in drop]
                 if not spans[rel]:
@@ -438,6 +583,8 @@ def apply(files: list[FileInfo], spans_by_file: dict[str, list[MaskSpan]], facto
                 break
             for rel in bad_files:
                 spans.pop(rel, None)
+                unprotected.add(rel)
+            lose_values(bad_values)
             for rel in list(spans):
                 spans[rel] = [sp for sp in spans[rel] if sp.value not in bad_values]
                 if not spans[rel]:
@@ -445,13 +592,79 @@ def apply(files: list[FileInfo], spans_by_file: dict[str, list[MaskSpan]], facto
         else:
             spans = {}
             outputs = {fi.rel: fi.raw for fi in files}
+            unprotected |= set(intended)
+
+    # ---- A10: diff locality (only when the simulation above ended clean)
+    if spans and not unprotected and env("GATEWAY_A10", "on") != "off":
+        start_state = {sp.value: factory.by_value.get(sp.value) for lst in spans.values() for sp in lst}
+        try:
+            tried: dict[str, int] = defaultdict(int)
+            bleeds = _bleeds(by_rel, spans)
+            stats["a10_lines"] = len(bleeds)
+            for rnd in range(LOCALITY_ROUNDS):
+                if not bleeds or not time_ok(15):
+                    break
+                # the right neighbour first, the left one when the right one was already redrawn
+                targets = []
+                for lv, rv in bleeds:
+                    pick = [v for v in ((rv, lv) if rnd % 2 == 0 else (lv, rv)) if v and tried[v] < 2]
+                    if pick and pick[0] not in targets:
+                        targets.append(pick[0])
+                if not targets:
+                    break
+                before = {v: factory.by_value[v] for v in targets}
+                for v in targets:
+                    tried[v] += 1
+                    factory.redraw(v)
+                used = {sp.value for lst in spans.values() for sp in lst}
+                _assign_surrogates(spans, factory)
+                outs2, bad_values, bad_files = _simulate(files, spans, factory, used)
+                after = _bleeds(by_rel, spans) if not (bad_values or bad_files) else None
+                if after is None or len(after) >= len(bleeds):
+                    for v, s in before.items():           # no gain or not restorable: take the redraws back
+                        factory._register(v, s)
+                    _assign_surrogates(spans, factory)
+                    outs2, bad_values, bad_files = _simulate(files, spans, factory, used)
+                    if bad_values or bad_files:
+                        raise RuntimeError("A10 revert did not reproduce the clean state")
+                    outputs = outs2
+                    continue
+                outputs, bleeds = outs2, after
+                stats["a10_redrawn"] += len(targets)
+            stats["a10_left"] = len(bleeds)
+        except Exception as exc:  # noqa: BLE001  never publish a half-repaired state: back to the audited one
+            log(f"A10 failed ({type(exc).__name__}): keeping the surrogates from before", "warn")
+            ok_back = False
+            try:
+                for v, s in start_state.items():
+                    if s is not None:
+                        factory._register(v, s)
+                _assign_surrogates(spans, factory)
+                outputs, bad_values, bad_files = _simulate(files, spans, factory, set(start_state))
+                ok_back = not (bad_values or bad_files)
+            except Exception:  # noqa: BLE001
+                ok_back = False
+            if not ok_back:
+                log("A10 rollback failed: writing the input unchanged", "error")
+                unprotected |= set(intended)
+                if report is not None:
+                    report["unprotected"] = set(unprotected)
+                return {fi.rel: fi.raw for fi in files}, {}
 
     # ---- A8 / A9
     used = sorted({sp.value for lst in spans.values() for sp in lst})
     mapping = {factory.by_value[v]: v for v in used}
     if len(mapping) != len(used) or json.loads(json.dumps(mapping, ensure_ascii=True)) != mapping:
         log("A8/A9 violated: writing the input unchanged", "error")
+        unprotected |= set(intended)
+        if report is not None:
+            report["unprotected"] = set(unprotected)
         return {fi.rel: fi.raw for fi in files}, {}
+    if unprotected:
+        stats["unprotected_files"] = len(unprotected)
+        log(f"audit: {len(unprotected)} files lost masks after failed repairs", "error")
+    if report is not None:
+        report["unprotected"] = set(unprotected)
     stats["values"] = len(mapping)
     stats["spans"] = sum(len(v) for v in spans.values())
     log("audit: " + " ".join(f"{k}={v}" for k, v in sorted(stats.items())))
