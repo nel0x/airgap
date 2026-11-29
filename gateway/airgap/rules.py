@@ -1124,9 +1124,6 @@ def _hint_value(c: Candidate, f: dict) -> bool:
 RE_HIDDEN_WORD = re.compile(r"[A-Za-z0-9_]{6,40}")
 
 
-RE_DECODE_CALL = re.compile(r"(?i)chr\(|fromcharcode|bytes\(|bytearray|decode|\.join|char|\(byte\)|byte\[\]|\[\]byte|string")
-
-
 def _hidden_word(c: Candidate, f: dict, dec: str, dec_cls: str) -> bool:
     """A short run of letters and digits that was written encoded on purpose: nobody spells a readable word as
     decimal character codes or base64-encodes a handful of random letters unless the point is to hide it
@@ -1140,11 +1137,7 @@ def _hidden_word(c: Candidate, f: dict, dec: str, dec_cls: str) -> bool:
         return False
     enc = c.encoding or f.get("decoded_enc")
     if enc == "charcodes":
-        # a plain list of numbers between 48 and 122 "decodes" to letters too (scores, temperatures, ids): it
-        # is a hidden word only where the code turns it into text or the name says credential (all 79 labelled
-        # lists on the four folds have one of the two)
-        return "x" not in c.value.lower() and (f.get("sem") in ("cred_strong", "cred_weak", "cred_hint")
-                                               or bool(RE_DECODE_CALL.search(c.line_text or "")))
+        return "x" not in c.value.lower()
     if enc in ("b64", "b64url") and "G1" in c.generators:
         return dec_cls == "plain" and (F.letter_noise(dec) or F.gibberish(dec))
     return False
@@ -1464,25 +1457,18 @@ def _private_dns_url_host(h: str, labels: list[str], c: Candidate) -> bool:
 RE_API_VERSION = r"v\d+(?:(?:alpha|beta)\d+)?"
 
 
-def _api_group(h: str, c: Candidate, path_form: bool) -> bool:
+def _api_group(h: str, c: Candidate) -> bool:
     """A Kubernetes API group (apiVersion: monitoring.acme.io/v1, an apiGroups list, gvr("x.k8s.io", "v1beta1"))
-    is a reverse-DNS name space for resource kinds, never contacted.
-
-    Two strengths. ``path_form`` False: the forms only Kubernetes writes (a value under apiGroups or apiVersion,
-    a host literal whose next argument is a version); they hold whatever the name looks like. ``path_form``
-    True: a scheme-less host followed by /vN, which an endpoint can be written as too (api.int.<company>.com/v1),
-    so the caller asks for it only after the checks for internal hosts."""
+    is a reverse-DNS name space for resource kinds, never contacted: a scheme-less host followed by /vN, a value
+    under an apiGroups key, or a host literal whose next argument is a version."""
+    if re.search(r"(?i)api_?groups", f"{c.identifier} {c.key_path}"):
+        return True
     lt = c.line_text or ""
-    e = re.escape(h)
-    if not path_form:
-        if re.search(r"(?i)api_?(?:groups|version)", f"{c.identifier} {c.key_path}"):
-            return True
-        if not re.search(r"(?i)[\"']v\d", lt):
-            return False
-        return bool(re.search(r"(?i)" + e + r"[\"']\s*,\s*[\"']" + RE_API_VERSION + r"[\"']", lt))
-    if "/v" not in lt.lower():
+    if "/v" not in lt.lower() and not re.search(r"(?i)[\"']v\d", lt):
         return False                  # cheap exit: no version on the line
-    return bool(re.search(r"(?i)(?<![/\w.-])" + e + r"/" + RE_API_VERSION + r"\b", lt))
+    e = re.escape(h)
+    return bool(re.search(r"(?i)(?<![/\w.-])" + e + r"/" + RE_API_VERSION + r"\b", lt)
+                or re.search(r"(?i)" + e + r"[\"']\s*,\s*[\"']" + RE_API_VERSION + r"[\"']", lt))
 
 
 def host_verdict(h: str, c: Candidate | None, f: dict, P: Prof) -> tuple[str, str]:
@@ -1506,7 +1492,7 @@ def host_verdict(h: str, c: Candidate | None, f: dict, P: Prof) -> tuple[str, st
         return "SAFE", "not_a_host"
     if len(labels) >= 3 and labels[0] in ("com", "org", "net", "io", "de", "edu", "gov", "uk", "fr"):
         return "SAFE", "package_name"
-    if c is not None and _api_group(h, c, False):
+    if c is not None and _api_group(h, c):
         return "SAFE", "api_group"
     if h in P.pub:
         return "SAFE", "profile_public_exception"
@@ -1551,10 +1537,6 @@ def host_verdict(h: str, c: Candidate | None, f: dict, P: Prof) -> tuple[str, st
         return "N", "local_suffix_host"
     if internal_suffix:
         return "SECRET", "internal_name"
-    # only now: a host the repo's own profile, an internal suffix or an internal label marks as internal stays
-    # internal, also when a version path follows it (api.int.<company>.com/v1 is an endpoint, not an API group)
-    if c is not None and _api_group(h, c, True):
-        return "SAFE", "api_group"
     public_domains = F.wordlist("public_domains")
     if reg in public_domains or h in public_domains:
         return "SAFE", "public_domain"
@@ -2122,10 +2104,9 @@ def classify_one(c: Candidate, fi: FileInfo | None, P: Prof, stats=None) -> None
         bearer = c.value[:m.start(1)].strip().lower() == "bearer"
         if bearer and _jwt_header_only(tok):
             return _final(c, "SAFE", "harmless_decoded")
-        # whatever decides this value in the end: the scheme word in front of it is never part of the mask
-        f["narrow"] = [(m.start(1), m.end(1), "token")]
         if not F.code_like(tok) and len(tok) >= 12 and (F.is_random(tok) or F.RE_TOKEN.match(tok)) and (
                 not bearer or _bearer_plausible(tok)):
+            f["narrow"] = [(m.start(1), m.end(1), "token")]
             return _final(c, "SECRET", "bearer")
     if kind in ("ip", "cidr"):
         _decide_ip(c, f, P)

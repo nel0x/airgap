@@ -316,11 +316,6 @@ class Client:
                 except Exception as exc:  # noqa: BLE001  bookkeeping must never cost a received answer
                     log(f"mellum bookkeeping failed: {type(exc).__name__}", "warn")
                 return text
-            if status == 429 or status >= 500:
-                # refused or failed before generating: nothing was spent, so the estimate goes back into the
-                # bucket (it stayed charged before, and a Retry-After of 1 s became 20 s of waiting for tokens)
-                with self._lock:
-                    self._tk.level = min(self._tk.cap, self._tk.level + min(est, self._tk.cap))
             self._update_limits(headers, est, None)
             if status == 429:
                 throttled += 1
@@ -686,9 +681,8 @@ def judge(client: Client, clusters: list[Cluster], cands: list[Candidate], files
         jobs: list[tuple[list[_Item], bool, int | None]] = [(b, t, None if t else 0) for b, t in batches]
         jobs.sort(key=lambda j: j[1])
         voted = _vote_items(items, batches, max_requests - len(batches))
-        vote_jobs: list[tuple[list[_Item], bool, int | None]] = []
         for chunk in _chunks(voted, BATCH_MAX):
-            vote_jobs += [(chunk, True, r) for r in VOTE_RADII[1:]]
+            jobs += [(chunk, True, r) for r in VOTE_RADII[1:]]
         log(f"mellum judge items={len(items)} batches={len(batches)} thinking={sum(1 for _, t in batches if t)} "
             f"asked={asked} unasked={len(items) - asked} voted={len(voted)}")
         extras_seen: set[tuple[str, int, str]] = set()
@@ -697,7 +691,8 @@ def judge(client: Client, clusters: list[Cluster], cands: list[Candidate], files
         def run(job) -> tuple[dict[str, str], list[tuple[str, int, str]]]:
             return _run_batch(client, job[0], files, profile, think=job[1], radius=job[2])
 
-        def collect(futures) -> None:
+        with ThreadPoolExecutor(max_workers=client.max_parallel) as pool:
+            futures = [pool.submit(run, j) for j in jobs]
             for fut in futures:
                 try:
                     verdicts, extras = fut.result()
@@ -710,12 +705,6 @@ def judge(client: Client, clusters: list[Cluster], cands: list[Candidate], files
                     if e not in extras_seen:
                         extras_seen.add(e)
                         res.extras.append(e)
-
-        with ThreadPoolExecutor(max_workers=client.max_parallel) as pool:
-            # two rounds: a further vote is cheaper than a first verdict, so side by side in the limiter it would
-            # get its tokens first every time and the last first verdicts would never be asked
-            collect([pool.submit(run, j) for j in jobs])
-            collect([pool.submit(run, j) for j in vote_jobs])
         for key, vs in votes.items():
             v = _combine(vs)
             if v:

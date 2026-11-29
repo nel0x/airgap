@@ -549,7 +549,7 @@ _CURLOPT = re.compile(r"""(?:(?<![\w])CURLOPT_|(?<![\w])pycurl\.|\.setopt\([ \t]
                       r"""(?P<opt>PROXYPASSWORD|PASSWORD|KEYPASSWD|SSLKEYPASSWD|SSLCERTPASSWD|"""
                       r"""PROXY_KEYPASSWD|PROXY_SSLKEYPASSWD|PROXY_SSLCERTPASSWD|TLSAUTH_PASSWORD|"""
                       r"""PROXY_TLSAUTH_PASSWORD|XOAUTH2_BEARER)(?![\w])[ \t]*+(?:,|=>)[ \t]*+[LNu]?"""
-                      r"""(?P<q>["'])(?P<v>(?:[^"'\\\r\n]|\\.){1,512}+)(?P=q)""")
+                      r"""(?P<q>["'])(?P<v>[^"'\r\n]{1,512}+)(?P=q)""")
 _NETRC = re.compile(r"""(?<![\w\-])(?:password|passwd)[ \t]++(?P<pw>[^\s'"]++)""")
 _PGPASS = re.compile(r"""(?m)^(?P<h>[^:\s#]{1,253}+):(?P<p>[0-9]{1,5}+|\*):(?P<d>[^:\s]{1,128}+):"""
                      r"""(?P<u>[^:\s]{1,128}+):(?P<pw>[^\s]{1,256}+)[ \t]*$""")

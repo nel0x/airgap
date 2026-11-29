@@ -328,9 +328,6 @@ def _items(text: str, ls: int, le: int, lits) -> list:
     while li < len(lits) and lits[li][1] <= ls:
         li += 1
     while p < le:
-        if li < len(lits) and lits[li][1] <= p:
-            li += 1                                # a literal nested inside the one just taken (JSON in a string):
-            continue                               # not a neighbour of it; _inner_chains looks at those
         if li < len(lits) and lits[li][0] <= p:
             if items and items[-1][0] == "id" and items[-1][3] == lits[li][0]:
                 items.pop()                        # string prefix such as f, r, b, @, $
