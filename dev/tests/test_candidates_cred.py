@@ -502,7 +502,8 @@ def test_g12_code_concatenated_lines_encrypted_header_and_putty():
            "Private-Lines: 1\nAAAAIQCq8vNz2LkT0wXr7mQ2pLs9Ab3\nPrivate-MAC: 9f3ac2b1d4e5f60718293a4b5c6d7e8f\n")
     _, c2 = gen(ppk, [], rel="id.ppk", fmt="text")
     has(c2, ppk, "AAAAIQCq8vNz2LkT0wXr7mQ2pLs9Ab3", "G12")
-    has(c2, ppk, "9f3ac2b1d4e5f60718293a4b5c6d7e8f", "G12")
+    # the MAC is a checksum over the file, not key material
+    assert not any("G12" in c.generators and c.value == "9f3ac2b1d4e5f60718293a4b5c6d7e8f" for c in c2)
     assert not any("G12" in c.generators and c.value == "AAAAC3NzaC1lZDI1NTE5" for c in c2)
 
 

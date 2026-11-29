@@ -48,10 +48,12 @@ def _run(fi, confirmed):
 @pytest.fixture(autouse=True)
 def _env(monkeypatch):
     monkeypatch.delenv("GATEWAY_A6_LIMIT", raising=False)
+    monkeypatch.delenv("GATEWAY_A6_UNCONFIRMED", raising=False)
     monkeypatch.delenv("GATEWAY_PLACEHOLDER", raising=False)
 
 
-def test_unconfirmed_in_code_only_inside_tokens():
+def test_unconfirmed_in_code_only_inside_tokens(monkeypatch):
+    monkeypatch.setenv("GATEWAY_A6_UNCONFIRMED", "tokens")     # the default repeats no unconfirmed value
     lines = _run(_file(), confirmed=False)
     assert VAL not in lines[0]          # the original span always stays masked
     assert VAL not in lines[1]          # another literal
@@ -64,7 +66,8 @@ def test_confirmed_in_code_everywhere():
     assert all(VAL not in ln for ln in lines)
 
 
-def test_non_code_and_tokenless_keep_old_behaviour():
+def test_non_code_and_tokenless_keep_old_behaviour(monkeypatch):
+    monkeypatch.setenv("GATEWAY_A6_UNCONFIRMED", "tokens")
     for fi in (_file(fmt="text", rel="notes.txt"), _file(with_tokens=False)):
         lines = _run(fi, confirmed=False)
         assert all(VAL not in ln for ln in lines), fi.rel
@@ -111,7 +114,7 @@ def test_js_template_substitution_is_not_string():
 
 def test_name_like_confirmed_value_is_not_repeated_into_identifiers():
     """A confirmed value that reads like a name is repeated in literals and comments, not in code."""
-    val = "privateKey"
+    val = "kelvaroKey"          # name-like but not a dictionary word (a plain word is not repeated at all)
     text = (f'SETTINGS = {{"signer": "{val}"}}\n'
             f"self.{val} = load()\n"
             f"# rotate {val} monthly\n")

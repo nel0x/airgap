@@ -96,6 +96,7 @@ def env(monkeypatch):
             monkeypatch.setenv("MELLUM_URL", mock.url)
         monkeypatch.setenv("GATEWAY_RPM", "6000")
         monkeypatch.setenv("GATEWAY_TPM", "100000000")
+        monkeypatch.setenv("GATEWAY_VOTES", "1")          # one verdict per value unless a test asks for the vote
         for k, v in extra.items():
             monkeypatch.setenv(k, str(v))
     return setup
@@ -170,7 +171,7 @@ def test_happy_path(env, server):
     assert r.verdicts == {"k0": "SECRET", "k1": "SAFE"}
     assert r.usage_tokens == 321
     body = m.calls[0]
-    assert body["temperature"] == 0 and body["max_tokens"] == mellum.MT_ITEM * 2 + mellum.MT_BASE
+    assert body["temperature"] == 0 and body["max_tokens"] == mellum._max_tokens(2, True, mellum.CTX_RADIUS)
     assert body["model"] == mellum.DEFAULT_MODEL
     assert m.auth[0] == "Bearer " + FAKE_KEY
     prompt = body["messages"][0]["content"]
@@ -190,8 +191,20 @@ def test_prompt_shape(env, server):
     prompt = m.calls[0]["messages"][0]["content"]
     assert "internal zones: corp.example" in prompt and "fictional people: Jo Test" in prompt
     assert "(decodes to: decoded-form)" in prompt
-    assert "line9" not in prompt and "line11" not in prompt         # only the candidate's own line, no window
-    assert "EXAMPLES" not in prompt and len(prompt) < 900           # compact: rules, facts, one item, answer format
+    # five lines before and after the value in the first verdict
+    assert "line5" in prompt and "line15" in prompt and "line4" not in prompt and "line16" not in prompt
+    assert "EXAMPLES" not in prompt and len(prompt) < 1300          # rules, facts, one item with its lines, format
+
+
+def test_prompt_without_context_shows_the_line_alone(env, server, monkeypatch):
+    monkeypatch.setenv("GATEWAY_CTX", "0")
+    m = server([ok("1: SAFE")])
+    env(m)
+    fi = repo()
+    clusters, cands = make_clusters(fi, [10])
+    mellum.judge(make_client(), clusters, cands, {fi.rel: fi}, RepoProfile())
+    prompt = m.calls[0]["messages"][0]["content"]
+    assert "line9" not in prompt and "line11" not in prompt
 
 
 def test_429_retry_after(env, server):
@@ -255,15 +268,16 @@ def test_network_error(env):
     assert c.sleeps == [2.0, 4.0]
 
 
-def test_empty_answer_single_item_is_judged_without_thinking(env, server):
-    m = server([ok(""), ok("1: SECRET")])
+def test_empty_answer_single_item_gets_no_verdict(env, server):
+    """A value the thinking loops over is not asked again (neither with more tokens nor without thinking):
+    no verdict, so it is masked fail-closed."""
+    m = server([ok(""), ok("1: SAFE")])
     env(m)
     c = make_client()
     fi = repo()
     _, r = judge(c, fi, [4])
-    assert r.verdicts == {"k0": "SECRET"}
-    assert [x["max_tokens"] for x in m.calls] == [mellum.MT_ITEM + mellum.MT_BASE, 112]   # no second try with more thinking tokens
-    assert "chat_template_kwargs" not in m.calls[0] and m.calls[1]["chat_template_kwargs"] == {"enable_thinking": False}
+    assert r.verdicts == {} and len(m.calls) == 1
+    assert m.calls[0]["max_tokens"] == mellum._max_tokens(1, True, mellum.CTX_RADIUS)
 
 
 def test_empty_answer_then_split(env, server):
@@ -566,7 +580,7 @@ def test_scoped_ratelimit_headers_are_read(env, server):
 
 
 def test_runaway_thinking_is_bounded(env, server):
-    """A batch whose thinking never ends costs a bounded number of requests and still gets verdicts."""
+    """A batch whose thinking never ends costs a bounded number of requests; its values stay without verdict."""
     holder = {}
 
     def script(prompt):
@@ -577,9 +591,9 @@ def test_runaway_thinking_is_bounded(env, server):
     m = holder["m"] = server([script])
     env(m)
     c = make_client()
-    _, r = judge(c, repo(), list(range(2, 14)))             # 12 items: 2 + 4 thinking requests, then 4 without
-    assert len(r.verdicts) == 12 and len(m.calls) == 10
-    assert sum("chat_template_kwargs" in x for x in m.calls) == 4
+    _, r = judge(c, repo(), list(range(2, 14)))             # 12 items: 2 + 4 thinking requests, then none
+    assert r.verdicts == {} and len(m.calls) == 6
+    assert not any("chat_template_kwargs" in x for x in m.calls)
 
 
 def test_profile_call_runs_without_thinking(env, server):
@@ -588,3 +602,37 @@ def test_profile_call_runs_without_thinking(env, server):
     d = mellum.extract_profile(make_client(), "The zone corp.example is internal.")
     assert d["internal_zones"] == ["corp.example"]
     assert m.calls[0]["chat_template_kwargs"] == {"enable_thinking": False} and m.calls[0]["max_tokens"] == 600
+
+
+# ---------------------------------------------------------------------------------------------------- votes
+
+def test_three_votes_from_three_views_decide_by_majority(env, server):
+    def script(prompt):
+        lines = sum(1 for ln in prompt.split("\n") if ln.startswith("      line"))
+        return ok("1: SAFE" if lines == 0 else "1: SECRET")     # the line alone -> SAFE, with context -> SECRET
+    m = server([script])
+    env(m, GATEWAY_VOTES=3)
+    _, r = judge(make_client(), repo(), [20])
+    seen = sorted(sum(1 for ln in x["messages"][0]["content"].split("\n") if ln.startswith("      line"))
+                  for x in m.calls)
+    assert seen == [0, 6, 10]                                    # the views of VOTE_RADII = (5, 0, 3)
+    assert r.verdicts == {"k0": "SECRET"}
+    widest = max(m.calls, key=lambda x: x["messages"][0]["content"].count("\n      line"))
+    assert widest["max_tokens"] == max(x["max_tokens"] for x in m.calls) > min(x["max_tokens"] for x in m.calls)
+
+
+def test_votes_combine():
+    c = mellum._combine
+    assert c(["SAFE", "SAFE", "SECRET"]) == "SAFE" and c(["SAFE", "SECRET", "SECRET"]) == "SECRET"
+    assert c(["SAFE", "SECRET"]) == "SECRET" and c(["SAFE", "SAFE"]) == "SAFE"      # two must agree on SAFE
+    assert c(["SAFE"]) == "SAFE" and c(["SECRET"]) == "SECRET" and c([]) == ""
+    assert c([mellum.LOOP]) == "" and c(["SAFE", mellum.LOOP, mellum.LOOP]) == ""    # masked, but not confirmed
+    assert c(["SAFE", mellum.LOOP, "SAFE"]) == "SAFE"
+
+
+def test_votes_only_as_far_as_the_request_budget_goes(env, server):
+    m = server([lambda prompt: ok("\n".join(f"{i}: SAFE" for i in range(1, prompt.count("\n[") + 1)))])
+    env(m, GATEWAY_VOTES=3)
+    c = make_client(budget=40.0)                # 40 s: 3 requests by the token rate
+    _, r = judge(c, repo(), list(range(2, 18)))  # 16 items = 2 first-vote requests, 1 spare: not enough for a pair
+    assert len(m.calls) == 2 and len(r.verdicts) == 16

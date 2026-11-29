@@ -670,6 +670,8 @@ _CODE_CHARS = frozenset("()[]{}<>\"'`\\’‘“”")
 RE_KV_PAIR = re.compile(r"[A-Za-z_][\w.-]{0,30}=[^=]")
 RE_DOTTED_IDENT = re.compile(r"[A-Za-z_$][\w$]{0,40}(?:(?:\.|::|->|#)[A-Za-z_$][\w$]{0,40})+")
 _SEG_SPLIT = re.compile(r"[-_.:/@=]+")
+# one part of a label: a name in one case, a number, at most a revision suffix (curve160r1, group3072, AES256)
+_RE_NAME_NUMBER = re.compile(r"(?:[a-z]{2,12}|[A-Z]{2,12}|[A-Z][a-z]{1,11})\d{1,5}(?:[A-Za-z]\d{0,2})?")
 
 
 RE_CODE_SYNTAX = re.compile(r"::|=>|->|\w\(|\)\.|\$\{|\{\{|\]\.|\w\[\w|\w\.\w+\(|</?[a-zA-Z][\w-]*[ >/]|^//|\*\*"
@@ -744,8 +746,10 @@ def is_random(v: str, f: dict | None = None) -> bool:
     segs = [s for s in _SEG_SPLIT.split(v) if s]
     if len(segs) >= 2 and all(len(s) <= 7 or s.isdigit() or _is_word(s.lower()) or wordlike_share(s) >= 0.5
                               or (s.isalpha() and (s.isupper() or s.islower()) and not gibberish(s))
+                              or _RE_NAME_NUMBER.fullmatch(s)
                               for s in segs):
-        return False                     # ubuntu-18.04, 6-4-stable, ca.crt.sha256, ERR_LIB_CONTEXT:104:name
+        return False                     # ubuntu-18.04, 6-4-stable, ca.crt.sha256, ERR_LIB_CONTEXT:104:name,
+                                         # group3072-7 (a name with a size, then a counter)
     if segs and all(s.isalpha() for s in segs):
         # letters only: random only when it does not read like words at all (single-case: long ones)
         joined = "".join(segs)
@@ -963,6 +967,12 @@ HARMLESS_DECODED = frozenset({"json_header", "json_plain", "mime", "header", "ur
 # repo statistics
 # ----------------------------------------------------------------------------------------------------------
 
+# A private key in any usual encoding has at least 32 characters (128 bit as hex; 256 bit as base64 has 43). A
+# shorter value in a field named like an asymmetric key is the NAME of a key (rules._key_reference).
+ASYM_KEY_MIN = 32
+RE_ASYM_KEY_IDENT = re.compile(r"(?i)(?:priv(?:ate)?|peer)[_-]?(?:pub(?:lic)?[_-]?)?key")
+
+
 class RepoStats:
     """Frequencies over all candidates of a repo (spec 8.2 'Datei-Kontext')."""
 
@@ -980,8 +990,9 @@ class RepoStats:
                 self.ident_count[c.identifier] += 1
                 win = window_of(c)
                 cls = ident_semantics(recover_identifier(c.identifier, win))[0]
-                if cls in ("cred_strong", "cred_weak"):
-                    self.cred_values.add(c.value)
+                if cls in ("cred_strong", "cred_weak") and not (
+                        len(c.value) < ASYM_KEY_MIN and RE_ASYM_KEY_IDENT.search(c.identifier)):
+                    self.cred_values.add(c.value)     # not the NAME of a key (see rules._key_reference)
 
     def file_hash_context(self, rel: str) -> bool:
         if rel not in self._hash_ctx:
@@ -996,6 +1007,9 @@ class RepoStats:
 
 
 RE_ASSIGN_TAIL = re.compile(r"([A-Za-z_][\w.-]{0,60})[\"']?\s*(?:=>|:=|[:=])\s*[\[({]?\s*[\"'`]?\s*\Z")
+# the only argument of a setter: ds.setPassword("..."), user.set_password('...'), SetAuthToken("...")
+RE_SETTER_TAIL = re.compile(r"(?<![A-Za-z0-9$])[Ss]et_?([A-Za-z][A-Za-z0-9]{1,40})\s*\(\s*[\"'`]\Z")
+RE_SETTER_CLOSE = re.compile(r"[\"'`]\s*\)")
 
 
 def window_of(c) -> str:
@@ -1034,6 +1048,12 @@ def compute(c, fi, stats: RepoStats | None = None) -> dict:
         m = RE_ASSIGN_TAIL.search(left[-80:])
         if m:
             ident, recovered = m.group(1).lower(), True
+        else:
+            # a setter call assigns its only argument to the field it names; bound only for credential fields,
+            # so the many setName("...") calls keep the features of an anonymous literal
+            m = RE_SETTER_TAIL.search(left[-80:])
+            if m and RE_SETTER_CLOSE.match(right) and ident_semantics(m.group(1))[0] == "cred_strong":
+                ident, recovered = m.group(1).lower(), True
     orig_ident = recover_identifier(ident, win)
     sem, base_cred, words = ident_semantics(orig_ident)
     alpha = alphabet_class(va)

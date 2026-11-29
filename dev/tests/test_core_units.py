@@ -271,10 +271,11 @@ def test_a6_masks_further_occurrences():
 
 
 def test_a6_short_values_whole_token_only():
-    f = fi("c.txt", "pass=x7Kq\nx7Kqzz and (x7Kq)\n")
-    out, mapping = run_core([f], [span_of(f, "x7Kq")])
+    # 6 characters: long enough to be repeated at all (decide._specific), short enough for whole tokens only
+    f = fi("c.txt", "pass=x7Kq9w\nx7Kq9wzz and (x7Kq9w)\n")
+    out, mapping = run_core([f], [span_of(f, "x7Kq9w")])
     text = out["c.txt"].decode()
-    assert "x7Kqzz" in text and "(x7Kq)" not in text
+    assert "x7Kq9wzz" in text and "(x7Kq9w)" not in text
 
 
 def test_a7_repairs_masked_key_and_identifier():

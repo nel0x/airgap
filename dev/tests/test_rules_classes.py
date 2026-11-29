@@ -211,7 +211,7 @@ SECRET_CASES = [
      "config_value", ""),
     ("int_ip", "c.py", 'BASTION = "185.77.31.22"  # prod bastion\n', "185.77.31.22", "ip", ("G10",),
      "string_literal", "BASTION"),
-    ("int_ip", "net.tf", 'cidr_block = "10.42.16.0/20"\n', "10.42.16.0/20", "cidr", ("G10",), "string_literal",
+    ("int_ip", "net.tf", 'cidr_block = "10.42.16.9/32"\n', "10.42.16.9/32", "cidr", ("G10",), "string_literal",
      "cidr_block"),
     # PII
     ("pii", "c.csv", "name,email,phone\nLena Brandauer,lena.brandauer@gmx.de,+49 171 4839201\n",

@@ -264,7 +264,10 @@ def _process_text(acc: _Acc, text: str, inherited: str, first_names, fict: bool 
             if fict or "fictional" in csig or "fictional" in ssig:
                 for m in RE_NAME.finditer(clause):
                     first, last = m.group(1), m.group(2)
-                    if first.lower() in first_names and last.lower() not in F.wordlist("common_words"):
+                    # a surname that is also a word (Wolf, Fischer, Braun) still names the person when the
+                    # surname list knows it; the sentence already says the people are made up
+                    if first.lower() in first_names and (last.lower() not in F.wordlist("common_words")
+                                                         or last.lower() in F.wordlist("last_names")):
                         acc.people.add(f"{first} {last}")
         if ssig - {"generic"}:
             carry = spol

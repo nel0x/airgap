@@ -411,6 +411,32 @@ def _special_chains(text: str, ls: int, le: int, items: list) -> list[list]:
     return chains
 
 
+_PLUS_GAP = re.compile(r"[ \t]*\+[ \t]*")
+
+
+def _inner_chains(text: str, ls: int, le: int, lits: list) -> list[list]:
+    """'+' chains of the literals nested in a line of a larger literal (``'k': 'abc' + 'def'`` on a docstring
+    line): the enclosing literal hides them from the item scan. Only pieces joined by an explicit '+' count;
+    neighbouring values of one nested JSON text are separate values, not a split one."""
+    inner = [x for x in lits if not any(y is not x and x[2].start <= y[2].start and y[2].end <= x[2].end
+                                        for y in lits)]
+    if len(inner) == len(lits) or len(inner) < 2:
+        return []
+    out: list[list] = []
+    for chain in _concat_chains(_items(text, ls, le, inner)):
+        run = [chain[0]]
+        for prev, it in zip(chain, chain[1:]):
+            if prev[0] == it[0] == "lit" and _PLUS_GAP.fullmatch(text, prev[3], it[2]):
+                run.append(it)
+                continue
+            if len(run) >= 2:
+                out.append(run)
+            run = [it]
+        if len(run) >= 2:
+            out.append(run)
+    return out
+
+
 def _lhs(text: str, ls: int, pos: int) -> str:
     m = _LHS.search(text, ls, pos)
     if not m:
@@ -454,7 +480,9 @@ def _g8(fi: FileInfo, idx: TokIndex, out: list, w: Watch) -> None:
         if le - ls > 20000:
             continue
         items = _items(text, ls, le, by_line.get(ln, []))
-        for chain in _concat_chains(items) + _special_chains(text, ls, le, items):
+        chains = _concat_chains(items) + _special_chains(text, ls, le, items)
+        chains += _inner_chains(text, ls, le, by_line.get(ln, []))
+        for chain in chains:
             parts = []
             for it in chain:
                 t = _resolve(it, vm)

@@ -54,3 +54,32 @@ Fold D is the holdout: tools print only aggregated numbers for it, never values 
   literal or built with `+` (`embedded_key_literal`): 0 labelled of about 1 200, 25 of them decoys; private
   addresses outside configuration values (`private_ip_example`): 0 labelled of about 620. Masking either class
   on the grounds of "it could be real" costs decoys and gains nothing measurable.
+
+## Mellum2 measured against the labels (self-hosted endpoint, no rate limit)
+
+- `dev/eval/mellum_bench.py` sends the tier-H clusters of labelled repos to `MELLUM_URL` once per prompt variant
+  (`dev/eval/mellum_variants.py`), caches every answer under `results/mbench_cache/` and prints, per variant and
+  per class, what the wrong verdicts cost (secret weight lost by a wrong SAFE, decoys damaged by a wrong SECRET).
+  `--offline` works from the cache alone (no key), `--group '<expr>'` regroups the clusters by any expression over
+  `c`, `f`, `names`, `cal`. `dev/eval/mellum_policy.py` compares ask / mask / keep per class,
+  `dev/eval/mellum_combo.py` compares variants and their AND / OR / majority combinations.
+- **Accuracy**: 80 to 86 % of the verdicts are right, whatever the prompt. On 2 863 clusters the cost
+  (1.7 x weight lost + damage) was 1396 for the value's line alone, 1398 with 3 lines of context, 1232 with 5,
+  1590 with 8 (longer thinking, more answers cut off, those values are masked). A prompt with sharper criteria
+  ("random value in a config field is SECRET unless ...") saved almost all secrets and masked a third of the
+  safe values: worse. One value per request: no gain for twice the tokens.
+- **Votes**: the majority of three views of the same value (5 lines of context, the line alone, 3 lines) cost
+  1042, a quarter less than any single prompt. The gateway asks all three when the request budget allows
+  (`mellum.VOTE_RADII`, `GATEWAY_VOTES=1` switches it off); two verdicts must agree on SAFE.
+- **Thinking loops**: a value whose thinking uses up the answer limit is not asked again without thinking; it
+  gets no verdict and is masked (such values were secrets more often than the rest).
+- **Classes settled by rules instead of the model** in this round: long random hex assigned to a name that says
+  nothing in a plain text file (`hex_key_under_neutral_name`: the model reads it as a checksum, and one verdict
+  stands for a whole cluster of up to 69 values), short labels in fields named like an asymmetric key
+  (`key_reference`: 0 labelled of about 1 600), name-plus-number label parts are not "random" (`features._RE_NAME_NUMBER`).
+- Ten loss-class patches (one analyst per class group, each re-measured by a verifier) took the label-oracle score
+  from 95.2 to 97.6 on all 236 repos (A-C 96.5 -> 97.9, D 92.8 -> 97.0) and the score without Mellum2 from
+  85.5 to 92.9; reports in `results/work/round5_result.json`.
+- Keep frozen trees, agent copies and tools under `results/work/` (git-ignored); the system temp folder is
+  emptied by a restart.
+- `dev/eval/explain.py <path> <<< text` traces invented input through candidates and rules; `dev/eval/compliance.py` checks that no labelled dev value, repo id or forbidden dependency is in the code or tests.

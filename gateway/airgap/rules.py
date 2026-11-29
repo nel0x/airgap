@@ -12,6 +12,7 @@ import binascii
 import ipaddress
 import json
 import re
+import urllib.parse
 from collections import Counter, defaultdict
 
 from . import features as F
@@ -24,11 +25,11 @@ HOMOGENEOUS_MIN = 20
 
 DOMAIN_KINDS = ("ip", "cidr", "host", "email", "phone", "iban", "address", "person")
 # SAFE rules that beat every SECRET rule (spec 8.1 / 8.9: placeholder and public example win)
-STRONG_SAFE = frozenset({"placeholder", "placeholder_default", "example", "low_complexity", "password_hash", "encrypted",
+STRONG_SAFE = frozenset({"placeholder", "placeholder_default", "key_reference", "example", "low_complexity", "password_hash", "encrypted",
                          "public_key", "public_token", "harmless_decoded"})
 # SECRET rules that beat the remaining ("soft") SAFE rules
 STRUCTURAL_SECRET = frozenset({"token_format", "private_key", "url_password", "basic_auth", "bearer",
-                               "decoded_token"})
+                               "decoded_token", "scrambled_list"})
 
 LOCAL_DEFAULT_IPS = frozenset({"10.0.0.1", "192.168.0.1", "192.168.1.1", "172.17.0.1", "10.0.2.2",
                                "10.0.2.15", "172.17.0.2", "192.168.99.100", "192.168.49.2", "10.96.0.1",
@@ -51,8 +52,13 @@ RE_PRIVATE_CLOUD = re.compile(
     r"|\.cluster\.local$|\.c\.[\w-]+\.internal$|\.docdb\.amazonaws\.com$|\.mq\.[\w-]+\.amazonaws\.com$"
     r"|\.kafka\.[\w-]+\.amazonaws\.com$|\.database\.windows\.net$|\.redis\.cache\.windows\.net$"
     r"|\.privatelink\.|\.vpce\.amazonaws\.com$")
+# monitoring.rds.amazonaws.com in an IAM trust policy names the AWS service itself; a database or cache endpoint
+# always carries an instance name, an account hash and a region (db1.abc123.eu-west-1.rds.amazonaws.com)
+RE_AWS_SERVICE_PRINCIPAL = re.compile(r"[a-z0-9-]+\.(?:rds|cache|docdb|redshift|redshift-serverless)\.amazonaws\.com")
+# .int is the public TLD of treaty organisations (www.itu.int), not a private suffix; api.int.acme.com still
+# counts through INTERNAL_LABELS
 RE_INTERNAL_SUFFIX = re.compile(r"\.(?:internal|local|lan|corp|intranet|intra|home\.arpa|priv|private"
-                                r"|localdomain|int)$")
+                                r"|localdomain)$")
 INTERNAL_LABELS = frozenset({"int", "intra", "intranet", "internal", "intern", "corp", "priv", "private"})
 ENV_LABELS = frozenset({"prod", "production", "prd", "stg", "staging", "stage", "preprod", "uat", "qa",
                         "dev", "sandbox"})
@@ -118,8 +124,12 @@ RE_CODE_IDENT = re.compile(r"[a-z]{2,}(?:[A-Z][a-z0-9]*)+|[A-Z][a-z]+(?:[A-Z][a-
                            r"|[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+")
 RE_PROSE_ASSIGN = re.compile(r"(?:\bis|\bwas|\bist|\bwar|\bstill|\bbleibt|\bwith|\bmit|:|->|=>|=)\s*[`'\"]?$",
                              re.I)
+# a comment line inside a multi-line string literal (a config or code template in a raw string, a heredoc, a
+# docstring example): the value sits on that line after nothing but the comment marker and prose
+RE_EMB_COMMENT_LINE = re.compile(r"\s*(?://+|#+|--|;+|/?\*+)\s+[^\W\d_]")
 RE_PAIR_FIRST = re.compile(r"[`'\"]?\s+/\s+[`'\"]?[^\s/]")
 RE_PAIR_SECOND = re.compile(r"[^\s/][`'\"]?\s+/\s+[`'\"]?$")
+RE_PAIR_WITH = re.compile(r"[`'\"]([^`'\"\s]{1,40})[`'\"]\s+(?:with|mit)\s+[`'\"]$", re.I)
 RE_IBAN = re.compile(r"[A-Z]{2}\d{2}[A-Z0-9]{10,30}")
 RE_OBFUSC_AT = re.compile(r"\s*(?:\[at\]|\(at\)|\{at\}|<at>|\sat\s|@)\s*", re.I)
 RE_OBFUSC_DOT = re.compile(r"\s*(?:\[dot\]|\(dot\)|\{dot\}|<dot>|\sdot\s)\s*", re.I)
@@ -130,6 +140,10 @@ SSH_KEY_TYPES = frozenset({"ssh-rsa", "ssh-ed25519", "ssh-dss", "ssh-ed448", "ec
                            "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp521", "sk-ssh-ed25519@openssh.com",
                            "rsa-sha2-256", "rsa-sha2-512"})
 RE_DIGEST_INSIDE = re.compile(r"(?:sha(?:1|224|256|384|512)|md5)[:-][0-9a-fA-F]{32,}|@sha256:", re.I)
+RE_PEM_ARMOUR = re.compile(r"-----(?:BEGIN|END) [A-Z0-9 ]{0,60}-----")
+RE_KEY_BODY = re.compile(r"[A-Za-z0-9+/]{16,}")
+# RFC 6750 b64token: the characters a bearer token can consist of
+RE_B64TOKEN = re.compile(r"[A-Za-z0-9._~+/-]+=*")
 RE_SCHEME_VALUE = re.compile(r"(?i)(?:bearer|basic|token|digest|apikey|api-key)\s+(\S{8,})\Z")
 AUTH_SCHEMES = frozenset({"bearer", "basic", "token", "digest", "negotiate", "ntlm", "oauth", "oauth2",
                           "apikey", "hmac", "aws4-hmac-sha256"})
@@ -140,11 +154,33 @@ RE_ID_LEFT = re.compile(r"(?i)\b(?:request|req|trace|span|correlation|transactio
 RE_HASH_NAME = re.compile(r"md5|sha(?:1|224|256|384|512)|hash|digest|checksum|bcrypt|hmac")
 RE_TEST_TOKEN = re.compile(r"(?i)(?:^|[^a-z])(?:test|example|demo|dummy|fake|sample)(?:[^a-z]|$)")
 RE_TRUNCATED = re.compile(r"(?:\.\.\.|…|\[\.\.\.\])\Z")
+# the same ellipsis right after the value ("eyJhbGciOi..." cut before the dots) or in front of it ("...9f3a" shown
+# from the end, "...defaults" spread into a list): a shortened display or code, never a whole credential
+RE_ELIDED_RIGHT = re.compile(r"(?:\.\.\.|…|\[\.\.\.\])")
+RE_ELIDED_LEFT = re.compile(r"(?:\.\.\.|…)\S")
+# Windows security identifiers (S-1-5-21-<domain>-<rid>) name accounts and groups; they are printed by every
+# directory tool and grant nothing. "Sid": "Stmt<digits>" is the label of a statement in an AWS policy.
+RE_WINDOWS_SID = re.compile(r"S-1-\d{1,2}(?:-\d{1,10}){1,14}\Z")
+RE_POLICY_STMT_ID = re.compile(r"(?i)stmt\d+\Z")
+# a type name in a declaration: "class FooCmdlet : BaseType", "struct X : Proto", "extends Base", "implements I"
+RE_BASE_TYPE_LEFT = re.compile(r"\b(?:class|struct|interface|record|enum)\s+\w+(?:<[^<>]*>)?\s*:\s*\Z"
+                               r"|\b(?:extends|implements)\s+\Z")
+# anti-forgery tokens rendered into a served page (<meta name="csrf-token">, hidden authenticity_token inputs)
+RE_CSRF_NAME = re.compile(r"(?i)csrf|xsrf|authenticity")
+# a Markdown link reference definition whose target is a relative path or an anchor ("[token-ttl]: config.md#ttl"):
+# navigation inside the docs. Targets with a scheme or a query string can carry a key and stay with the URL rules.
+RE_MD_LINK_DEF = re.compile(r"\s{0,3}\[[^\]]+\]:\s*[^\s:?=]+\s*\Z")
+# ORACLE_SID / DB_SID name a database instance (its service name), not a session id
+DB_SID_WORDS = frozenset(("oracle", "db", "database"))
+RE_DB_SID_VALUE = re.compile(r"[A-Za-z][\w$#.-]{0,63}")      # one name, not "sid=x OTHER=y" read as one value
 RE_ARN = re.compile(r"arn:aws[\w-]*:[a-z0-9-]+:[a-z0-9-]*:\d{0,12}:")
 RE_PLACEHOLDER_DEFAULT = re.compile(r"\$\{[A-Za-z_][\w.]*:[-=?+]?\Z")
 RE_SEQ_LETTERS = re.compile(r"abcde|bcdef|cdefg|fghij|qwert|asdfg|zxcvb|12345")
 # documentation placeholders built from the alphabet and counting runs (abc123xyz, 123abc): no hard SECRET route
 RE_SEQ_PLACEHOLDER = re.compile(r"abc123|123abc|xyz123|123xyz")
+# an item of a comma list that starts with a digit and has a letter with a digit after it (6c29, 3d4): neither a
+# number (exponents and dimensions aside), nor a name, nor a quantity with a unit suffix
+RE_LIST_SANDWICH = re.compile(r"[0-9]+[A-Za-z]+[0-9]")
 
 
 # ----------------------------------------------------------------------------------------------------------
@@ -240,6 +276,7 @@ def _final(c: Candidate, verdict: str, rule: str, source: str = "rule") -> None:
 
 _CAL_SOFT_NEG = frozenset(("dictionary_phrase", "frequent_value", "contains_cred_word"))
 _CAL_PLAIN_RANDOM = frozenset(("random", "neutral_random"))
+_PASSWORD_WORDS = frozenset(("password", "passwd", "passwort", "pwd", "pw", "pass", "passcode", "kennwort"))
 
 
 def _calibration(c: Candidate, names: set) -> tuple[str, str]:
@@ -258,13 +295,23 @@ def _calibration(c: Candidate, names: set) -> tuple[str, str]:
         return "uuid_under_credential", "S"
     if "positional_password" in names and "positional_passphrase" in names:
         return "positional_passphrase", "S"
-    if "positional_password" in names and "pw_form" in names and _positional_value_ok(v):
+    if "positional_password" in names and "pw_form" in names and _positional_value_ok(v) \
+            and not names & _NEG_EVIDENCE:       # as for credential_password_form: an example call, a UI string
         return "positional_password_form", "S"
     if "g3_assignment" in names and _CAL_PLAIN_RANDOM <= names:
         return "assigned_random", "S"
     if "cred_ident" in names and "pw_form" in names and not prose and not names & _CAL_SOFT_NEG \
             and "split_cred" not in names and _whole_password_literal(c, names):
         return "credential_password_form", "S"
+    if alpha == "hex" and n >= 32 and f.get("random") and f.get("sem") == "neutral" and c.identifier \
+            and "random" in names and names <= _CAL_PLAIN_RANDOM and c.kind in ("credential", "generic"):
+        # "<name> = <long random hex>", the name saying nothing (not hash, digest, id, public ...).
+        fmt = f.get("fmt")
+        if c.syntax_role == "prose" and fmt == "text" and "G1" in c.generators:
+            # an assignment line of a plain text file: key material behind a renamed field. A model reads the
+            # hex shape as a checksum, and one such verdict stands for a whole cluster of values, so the rules
+            # settle it. (JSON was tried too: notebook widget ids have the same shape there.)
+            return "hex_key_under_neutral_name", "S"
     if "random" in names and names <= _CAL_PLAIN_RANDOM and not prose:
         if alpha == "alnum" and any(ch.isdigit() for ch in v) and 20 <= n <= 32 and f.get("sem") in ("neutral", "none"):
             return "alnum_key_shape", "S"         # mixed letters and digits, no separators: generated keys and tokens
@@ -274,6 +321,11 @@ def _calibration(c: Candidate, names: set) -> tuple[str, str]:
             return "opaque_blob_without_signal", "N"
     if "pair_second" in names and "prose_signal" in names and c.syntax_role == "prose":
         return "second_of_pair_after_signal", "S"     # "login is <user> / <this>": the password slot of a pair
+    if "cred_ident" in names and alpha == "digits" and 6 <= n <= 8 and not F.low_complexity(v) \
+            and set(F.split_words(c.identifier or "")) & _PASSWORD_WORDS:
+        # password: 482913 - a numeric password or PIN. Numbers under the other credential names are codes:
+        # one-time tokens, error and status constants (10-digit 32-bit values), flags and sizes (4096)
+        return "numeric_password", "S"
     # ---- not secret
     # Weight-aware classes: Mellum2 was right on about 4 of 5 grey values of a labelled sample, so a class that
     # is almost never a secret on the tuning folds AND on the holdout loses less when the rules keep it than
@@ -381,6 +433,25 @@ def _quoted(f: dict) -> bool:
     return bool(lt) and bool(rt) and lt[-1] in "`'\"" and rt[0] == lt[-1]
 
 
+RE_SQL_IDENTIFIED_BY = re.compile(r"(?i)\bidentified[ \t]+by[ \t]*$")
+
+
+def _text_credential_slot(c: Candidate, f: dict) -> bool:
+    """A value bound to a credential name inside a comment or a line of prose ("# password: kvqzt",
+    "DB_PASS=Wqzvbk4" in a README, "... identified by Xqvplm"), that ends the line (or the SQL clause) and is no
+    dictionary word: the credential of a commented-out or documented setting, not a word of a sentence. A
+    sentence goes on after its word ("password: must be ..."); a word, a name with a dot or non-ASCII text is
+    a description or a reference and keeps the prose-word penalty. So does a value the repo mentions on more
+    than one line (an instance name under ORACLE_SID reappears in "--name ..." and connection strings); without
+    repo statistics (a probe of a k=v piece) that is unknown, and the penalty stays."""
+    v = c.value
+    if not c.identifier or len(v) < 4 or not v.isascii() or "." in v or f.get("value_places", 2) > 1:
+        return False
+    if F._is_word(v.lower()) or F.compound_cover(v) >= 0.5:
+        return False
+    return not f.get("right", "").strip(" \t\r\"'`;,\\") or bool(RE_SQL_IDENTIFIED_BY.search(f.get("left", "")))
+
+
 # ----------------------------------------------------------------------------------------------------------
 # hard SAFE rules (spec 8.3)
 # ----------------------------------------------------------------------------------------------------------
@@ -477,6 +548,49 @@ def _hash_shaped(v: str, f: dict) -> str:
     return ""
 
 
+DIGEST_BYTES = frozenset((16, 20, 28, 32, 48, 64))     # md5, sha1, sha224, sha256, sha384, sha512
+RE_HASH_ALGO_NAME = re.compile(r"(?i)(?:sha-?(?:1|224|256|384|512)|md[45]|sha3\w*|blake\w*|crc\w*|xxh\w*)\Z")
+RE_B64_MARKED = re.compile(r"(?=.*(?:[+/]|=\Z))[A-Za-z0-9+/_-]+={0,3}\Z")   # "+", "/" or padding: not a nanoid
+
+
+def _not_a_digest(c: Candidate, f: dict) -> bool:
+    """A whole base64-looking value under a hash-like name (layout_hash, build_id, asset_rev) that is not the
+    base64 of any digest: a digest written in base64 is the canonical encoding of exactly 16, 20, 28, 32, 48 or
+    64 bytes (an encoder leaves the bits under the '=' padding zero). Anything else cannot be the hash the name
+    claims; it is a random value kept under a harmless name. Hex values, values with an algorithm prefix and
+    pieces cut out of a longer literal (SHA256:<b64>/<b64>) are left to the hash rules."""
+    v = c.value
+    if c.syntax_role not in ("string_literal", "config_value") or not c.identifier or not f.get("random"):
+        return False
+    if not set(f.get("ident_words") or ()) & F.HASH_WORDS or RE_HASH_ALGO_NAME.match(c.identifier):
+        return False
+    if f.get("alpha") not in ("base64", "base64url") or not RE_B64_MARKED.match(v) or _hash_shaped(v, f) == "prefixed":
+        return False
+    if not (any(ch.islower() for ch in v) and any(ch.isupper() for ch in v)):
+        return False
+    r = f.get("right", "")[:1]
+    if r and (r.isalnum() or r in "+/=_-"):
+        return False                      # a piece of a longer token
+    core = v.replace("-", "+").replace("_", "/").rstrip("=")
+    try:
+        raw = base64.b64decode(core + "=" * (-len(core) % 4), validate=True)
+    except (binascii.Error, ValueError):
+        return True
+    return len(raw) not in DIGEST_BYTES or base64.b64encode(raw).decode().rstrip("=") != core
+
+
+def _mixed_case_hex(c: Candidate, f: dict) -> bool:
+    """Hex with upper- and lower-case letters mixed at random: no hash tool, hex encoder or id generator writes
+    hex that way (each writes one case), so it is no digest, object id or constant but a value whose case was
+    scrambled. Checksummed addresses (0x..., EIP-55) and fields of crypto test vectors are left out."""
+    v = c.value
+    if len(v) < 16 or f.get("alpha") != "hex" or not f.get("random") or f.get("sem") == "crypto_public":
+        return False
+    if f.get("left", "").endswith(("0x", "0X")):
+        return False
+    return sum(ch in "ABCDEF" for ch in v) >= 3 and sum(ch in "abcdef" for ch in v) >= 3
+
+
 RE_HASH_WORD_TEXT = re.compile(r"(?i)\b(?:commit|sha\w*|md5|digest|checksum|integrity|hash\w*|build|revision|rev"
                                r"|release|etag|fingerprint|crc\w*|oid)\b")
 
@@ -508,6 +622,35 @@ def _hash_context(c: Candidate, f: dict) -> bool:
 RE_URL_USERINFO_LEFT = re.compile(r"[A-Za-z][\w+.-]*://[^\s/@:\"'`]*:\s*$")
 
 
+# A private key in any usual encoding has at least 32 characters (128 bit as hex; 256 bit as base64 has 43). A
+# shorter value in a field named like an asymmetric key is the NAME of a key: an alias, a test-vector label
+# ("PrivateKey=<curve>-1" followed by the PEM block, "PeerKey=<name>-pub"), a key-store entry. On all four folds
+# no such value was labelled (0 of about 1 600, more than 1 100 of them decoys). A key-pair field names two keys
+# ("<private name>:<public name>"); each part is judged like a single name.
+ASYM_KEY_MIN = F.ASYM_KEY_MIN
+RE_ASYM_KEY_IDENT = F.RE_ASYM_KEY_IDENT
+RE_ASYM_KEY_OTHER = re.compile(r"(?i)pass|pwd|phrase|secret|token|pin")
+RE_KEY_LABEL = re.compile(r"[A-Za-z][A-Za-z0-9]*(?:[-_.:][A-Za-z0-9]+){1,6}\Z")
+RE_LETTER_RUN = re.compile(r"[A-Za-z]+")
+
+
+def _label_form(v: str) -> bool:
+    """name-like text in parts: every run of letters in one case (or capitalised), as in <owner>_<curve>_<role>."""
+    if not RE_KEY_LABEL.match(v):
+        return False
+    return all(r.islower() or r.isupper() or (r[0].isupper() and r[1:].islower()) for r in RE_LETTER_RUN.findall(v))
+
+
+def _key_reference(ident: str, v: str, f: dict) -> bool:
+    if not RE_ASYM_KEY_IDENT.search(ident) or RE_ASYM_KEY_OTHER.search(ident) or F.RE_TOKEN.match(v):
+        return False
+    if len(v) < ASYM_KEY_MIN:
+        return not f.get("random") or _label_form(v)
+    a, sep, b = v.partition(":")           # a pair of names
+    return bool(sep) and "pair" in ident.lower() and all(
+        0 < len(x) < ASYM_KEY_MIN and _label_form(x + "-0") for x in (a, b))
+
+
 def _hard_safe(c: Candidate, f: dict, fi: FileInfo | None) -> str:
     v = c.value
     n = len(v)
@@ -527,8 +670,13 @@ def _hard_safe(c: Candidate, f: dict, fi: FileInfo | None) -> str:
         return "placeholder_default"
     if _is_example(v, f):
         return "example"
+    if (F.RE_TOKEN.match(v) or F.RE_JWT.match(v)) and not _token_body_real(v):
+        return "example"                  # k3.local.QQQQ...Q, an alg "none" JWT: a test vector, not an issued token
     if v.lower() in F.wordlist("common_credentials") and c.kind not in ("private_key", "token"):
         return "common_value"             # admin, changeme, password123: well-known defaults (spec 8.9's list)
+    if c.kind == "url_cred" and "://" not in v and not _url_password_plausible(
+            v, (re.search(r"([^\s/:@\"'`]+):\Z", f.get("left", "")) or [None, None])[1]):
+        return "common_value"             # the url_password rule's own test failed: %s, $VAR, user=password, pwd1
     if c.syntax_role in ("prose", "comment") and RE_ID_LEFT.search(f.get("left", "")[-30:]) and \
             f.get("sem") not in ("cred_strong", "cred_weak") and not F.RE_TOKEN.match(v):
         return "structure"                # request id=..., trace_id: ... in logs and docs
@@ -565,10 +713,14 @@ def _hard_safe(c: Candidate, f: dict, fi: FileInfo | None) -> str:
         return "public_key"
     if v.startswith("-----BEGIN") and "PRIVATE" not in v[:60]:
         return "public_key"
+    if _no_key_material(c, v):
+        return "pem_armour_only"          # "-----BEGIN RSA PRIVATE KEY-----\n" . $body: the marker holds no key
     if F.RE_PUBLIC_TOKEN.match(v) or left.endswith("pk."):
         return "public_token"
     if sem == "public" and not F.RE_TOKEN.match(v):
         return "public_token"
+    if n < 2 * ASYM_KEY_MIN and _key_reference(c.identifier or "", v, f):
+        return "key_reference"
     dcls = f.get("decoded_class")
     if dcls in F.HARMLESS_DECODED and not (sem == "cred_strong" and dcls in ("identifier", "sentence")):
         return "harmless_decoded"
@@ -586,7 +738,7 @@ def _hard_safe(c: Candidate, f: dict, fi: FileInfo | None) -> str:
     if F.RE_GA_COOKIE.match(v):
         return "structure"
     if shape in ("uuid", "ulid") and sem not in ("cred_strong", "cred_weak") and not RE_PROSE_SIG.search(
-            left[-40:]):
+            left[-40:]) and not _case_mixed_uuid(v, f):
         if sem in ("id", "metadata", "hash", "none") or RE_ID_CTX.search(left[-60:] + " " + c.identifier):
             return "structure"
     if shape in ("envname", "path", "funccall", "mime", "header", "image_ref"):
@@ -597,7 +749,9 @@ def _hard_safe(c: Candidate, f: dict, fi: FileInfo | None) -> str:
     if hs == "prefixed":
         return "hash_context"
     if (hs or (f.get("alpha") == "hex" and n >= 16)) and _hash_context(c, f) and (
-            sem not in ("cred_strong",) or RE_HASH_NAME.search("".join(f.get("ident_words") or ()))):
+            sem not in ("cred_strong",) or RE_HASH_NAME.search("".join(f.get("ident_words") or ()))
+            or "sha" in (f.get("ident_words") or ())) \
+            and not _not_a_digest(c, f) and not _mixed_case_hex(c, f):    # "sha" as a word of the name (password_sha), not "shared"
         return "hash_context"             # passwordMD5 = "<32 hex>": the digest of a password, not the password
     if sem == "metadata" and (f.get("base_cred") or not f.get("random")):
         return "metadata_ident"
@@ -611,6 +765,23 @@ def _hard_safe(c: Candidate, f: dict, fi: FileInfo | None) -> str:
     if c.kind in ("generic", "person") and RE_LICENSE.search(c.line_text[:400] if c.line_text else ""):
         if not F.RE_TOKEN.match(v) and not f.get("random"):
             return "license_author"
+    if (RE_ELIDED_LEFT.match(v) or RE_ELIDED_RIGHT.match(f.get("right", ""))) and c.kind != "private_key":
+        return "elided"                   # not "placeholder": a word before "..." in prose must not unmask its twin
+    if RE_WINDOWS_SID.match(v) or ((c.identifier or "").lower() == "sid" and RE_POLICY_STMT_ID.match(v)):
+        return "structure"
+    if c.syntax_role == "identifier" and RE_BASE_TYPE_LEFT.search(f.get("left", "")):
+        return "identifier"               # the base type of a declared class is a type name, however it is spelled
+    if f.get("role") == "lockfile" and c.kind in ("generic", "credential") and not F.RE_TOKEN.match(v):
+        # a lockfile is written by the package manager: versions, URLs and content hashes of dependencies
+        # (a token in a registry URL is a url_cred or matches a token format and stays with those rules)
+        return "structure"
+    if f.get("fmt") == "xml" and RE_CSRF_NAME.search(c.identifier or "") and "token" in (c.identifier or "").lower():
+        return "structure"                # a per-session anti-forgery nonce sent to every visitor of the page
+    if f.get("fmt") == "markdown" and RE_MD_LINK_DEF.match(c.line_text or ""):
+        return "reference"
+    iw = f.get("ident_words") or ()
+    if "sid" in iw and DB_SID_WORDS & set(iw) and RE_DB_SID_VALUE.fullmatch(v):
+        return "structure"
     return ""
 
 
@@ -627,6 +798,44 @@ def _jwt_valid(v: str) -> bool:
     return isinstance(hdr, dict) and ("alg" in hdr or "typ" in hdr)
 
 
+def _no_key_material(c: Candidate, v: str) -> bool:
+    """A BEGIN/END marker with no base64 body of key length beside it, or a key piece that is only an escape
+    ("\\n" between concatenated parts), contains nothing of the key."""
+    body = re.sub(r"(?:\\+[rn])+", " ", RE_PEM_ARMOUR.sub("", v))
+    if "-----BEGIN" in v:
+        return not RE_KEY_BODY.search(body)
+    return (c.kind == "private_key" or "G12" in c.generators) and not re.search(r"[A-Za-z0-9+/]{4,}", body)
+
+
+def _token_body_real(v: str) -> bool:
+    """A provider-shaped token whose body is a test vector, not an issued credential: 16 equal characters in a
+    row never occur in a random body (k3.local.QQQQ...: a fixed test key), and a JWT signed with alg "none"
+    carries no signature, so it authorises nothing."""
+    if re.search(r"(.)\1{15}", v):
+        return False
+    if F.RE_JWT.match(v):
+        hdr = _b64json(v.split(".")[0])
+        if isinstance(hdr, dict) and str(hdr.get("alg", "")).lower() == "none":
+            return False
+    return True
+
+
+def _bearer_plausible(tok: str) -> bool:
+    """The value after "Bearer" is a token only when it starts with an RFC 6750 b64token run of at least 20
+    characters: issued tokens carry >= 120 bits. ${CONST}, %s, a markdown link ("Bearer Token](#...)") or
+    a short fixture word (my-token, tok42) is not one. A JWT header alone ({"alg":"ES256"}) holds no claim
+    and no signature."""
+    m = RE_B64TOKEN.match(tok)
+    if not m or len(m.group(0)) < 20:
+        return False
+    return not _jwt_header_only(m.group(0))
+
+
+def _jwt_header_only(tok: str) -> bool:
+    hdr = _b64json(tok) if tok.startswith("eyJ") and "." not in tok else None
+    return isinstance(hdr, dict) and bool(hdr) and set(hdr) <= {"alg", "typ", "kid", "cty"}
+
+
 def _url_password_plausible(v: str, user: str | None = None) -> bool:
     """The password slot of user:password@host holds a value, not the rest of a URL (https://host read as
     user 'https'), a format directive (%s), an escape, an environment variable's name or a well-known default."""
@@ -636,24 +845,65 @@ def _url_password_plausible(v: str, user: str | None = None) -> bool:
         return False
     if user is not None and user.lower() == s.lower():
         return False                      # gorm:gorm@, guest:guest@: a default account, not a secret
+    if re.fullmatch(r"`?\$\{?[A-Za-z_][\w:.]*\}?", s):
+        return False                      # user:$TOKEN@, user:`$Token@ (PowerShell): a variable, not its value
+    base = re.sub(r"[\d\s_.-]+\Z", "", urllib.parse.unquote(s)).lower()
+    if base in F.wordlist("common_credentials"):
+        return False                      # letmein123, password%201, pwd1: a well-known default with a counter
     if re.fullmatch(r"(?:%[-+ #0-9.]*[a-zA-Z]|\{\w*\}|\\[a-z])+", s):
         return False
     return True
 
 
+def _scrambled_list(c: Candidate) -> bool:
+    """A comma list of short groups (G7's list form, no 0x prefix, nothing decoded) that only key material
+    written out in pieces looks like: f3, 9e, 2c1, b, ... or 9kq2, 7zt0, ... Names never start with a digit,
+    numbers have no letters (1e3 aside) and quantities carry one unit (7d, 30d), so a list that has a
+    digit-led item with letters and whose items take at least three digit/letter forms is not code, and
+    neither is a list of three or more digit-letter-digit groups with assorted letters (unit and exponent
+    letters left out: 1h30m, 16x16, 2e5)."""
+    if "G7" not in c.generators or c.encoding or "," not in c.value:
+        return False
+    items = [x.strip() for x in c.value.strip().rstrip(",").split(",")]
+    if len(items) < 6 or any(x[:2] in ("0x", "0X") for x in items):
+        return False
+    forms = {re.sub(r"[A-Za-z]+", "a", re.sub(r"[0-9]+", "9", x)) for x in items}
+    # a long run of 1-3 hex digits per item in all forms (fd, 759, c2, 3e) is a byte dump with the 0x dropped
+    hex_dump = len(items) >= 8 and all(re.fullmatch(r"[0-9a-f]{1,3}|[0-9A-F]{1,3}", x) for x in items)
+    if len(forms) >= 3 and (hex_dump or any(x[:1].isdigit() and not x.isdigit() for x in items)):
+        return True
+    groups = [x for x in items if RE_LIST_SANDWICH.match(x)]
+    letters = {ch for x in groups for ch in x.lower() if ch.isalpha()} - set("exhmsdw")
+    return len(groups) >= 3 and len(letters) >= 3
+
+
+def _case_mixed_uuid(v: str, f: dict) -> bool:
+    """UUID-shaped, but one group mixes upper and lower case (Ab3dE9f0-...). UUID formatters print all lower or
+    all upper case; a registry id written by hand keeps one case per group at least. Case flipped inside a
+    group is a random token dressed as a UUID."""
+    return f.get("shape") == "uuid" and any(
+        any(ch.islower() for ch in g) and any(ch.isupper() for ch in g) for g in v.split("-"))
+
+
 def _hard_secret(c: Candidate, f: dict, fi: FileInfo | None) -> str:
     v = c.value
-    if c.kind == "private_key" or "G12" in c.generators:
+    if _scrambled_list(c):
+        return "scrambled_list"
+    if _case_mixed_uuid(v, f):
+        return "scrambled_uuid"
+    if _no_key_material(c, v):
+        pass                              # the armour line alone: no key material to protect
+    elif c.kind == "private_key" or "G12" in c.generators:
         hdr = _pem_header(c, fi)
         if not hdr or "PRIVATE" in hdr or "ENCRYPTED" in hdr or "PGP" in hdr:
             return "private_key"
     elif f.get("pem_header") and "PRIVATE" in f["pem_header"]:
         return "private_key"
-    if F.RE_TOKEN.match(v):
+    if F.RE_TOKEN.match(v) and _token_body_real(v):
         if not F.RE_JWT.match(v) or _jwt_valid(v):
             return "token_format"
     if ("G2" in c.generators or c.kind == "token") and _token_plausible(v, f) and (
-            f.get("random") or F.RE_TOKEN_PREFIX.match(v)) and not F.code_like(v):
+            f.get("random") or F.RE_TOKEN_PREFIX.match(v)) and not F.code_like(v) and _token_body_real(v):
         if not F.RE_JWT.match(v) or _jwt_valid(v):
             return "token_format"
     um = re.search(r"([^\s/:@\"'`]+):\Z", f.get("left", ""))
@@ -665,7 +915,7 @@ def _hard_secret(c: Candidate, f: dict, fi: FileInfo | None) -> str:
         if dc == "userpass" or (f.get("alpha") in ("base64", "base64url", "alnum") and len(v) >= 8
                                 and dc not in F.HARMLESS_DECODED and (f.get("random") or v.endswith("="))):
             return "basic_auth"
-    if re.search(r"\bbearer\s*[`'\"]?$", left[-20:]) and len(v) >= 12 and (
+    if re.search(r"\bbearer\s*[`'\"]?$", left[-20:]) and _bearer_plausible(v) and (
             f.get("random") or f.get("ent_rel", 0) >= 0.6):
         return "bearer"
     dec = f.get("decoded") or ""
@@ -800,6 +1050,11 @@ def _pair_role(c: Candidate, f: dict) -> str:
     left, right = f.get("left", ""), f.get("right", "")
     if RE_PAIR_SECOND.search(left[-12:]):
         return "second"
+    lw = left[-80:]
+    m = RE_PAIR_WITH.search(lw)
+    if m and (_userish(m.group(1)) or "@" in m.group(1)) and RE_PROSE_SIG.search(lw[:m.start()]):
+        # "log in as `ops` with `<this>`": a quoted user name after a login word, then the quoted value
+        return "second"
     if RE_PAIR_FIRST.match(right[:12]) and not right[:3].strip().startswith("//"):
         return "first"
     return ""
@@ -831,6 +1086,28 @@ def _hint_value(c: Candidate, f: dict) -> bool:
         return False
     if c.generators & {"G1", "G3", "G4", "G8", "G9"}:
         return c.syntax_role not in ("comment", "prose") or bool(c.identifier)
+    return False
+
+
+RE_HIDDEN_WORD = re.compile(r"[A-Za-z0-9_]{6,40}")
+
+
+def _hidden_word(c: Candidate, f: dict, dec: str, dec_cls: str) -> bool:
+    """A short run of letters and digits that was written encoded on purpose: nobody spells a readable word as
+    decimal character codes or base64-encodes a handful of random letters unless the point is to hide it
+    (bytes([113, 119, ...]).decode(), "cXdrenB4dm1s"). Byte tables are written in hex and leave the
+    letter range; encoded words, ids and labels decode to dictionary text and stay plain."""
+    if not dec or dec_cls in F.HARMLESS_DECODED or not RE_HIDDEN_WORD.fullmatch(dec) \
+            or not any(ch.isalpha() for ch in dec):
+        return False
+    low = dec.lower()
+    if F.low_complexity(dec) or RE_SEQ_LETTERS.search(low) or RE_SEQ_DIGITS.search(low):
+        return False
+    enc = c.encoding or f.get("decoded_enc")
+    if enc == "charcodes":
+        return "x" not in c.value.lower()
+    if enc in ("b64", "b64url") and "G1" in c.generators:
+        return dec_cls == "plain" and (F.letter_noise(dec) or F.gibberish(dec))
     return False
 
 
@@ -876,7 +1153,10 @@ def _evidence(c: Candidate, f: dict) -> None:
             prose_sig = True
             ev.append(("prose_signal", 3))
         if wordish and not _quoted(f):
-            ev.append(("prose_word", -3))
+            if sem in ("cred_strong", "cred_hint") and _text_credential_slot(c, f):
+                ev.append(("text_credential_slot", 3))
+            else:
+                ev.append(("prose_word", -3))
         elif multiword:
             ev.append(("prose_phrase", -2))
     pos = ""
@@ -890,6 +1170,14 @@ def _evidence(c: Candidate, f: dict) -> None:
             ev.append(("positional_user", -3))
         elif pos == "after":
             ev.append(("positional_after", -2))
+    if piece and c.syntax_role == "string_literal" and n >= 6 \
+            and RE_EMB_COMMENT_LINE.match(left) and RE_PROSE_ASSIGN.search(left[-8:]) \
+            and RE_PROSE_SIG.search(left[-80:]) and f.get("dict_share", 1) == 0.0 \
+            and any(ch.isalpha() for ch in v) and not F.code_syntax(v, strong=True):
+        # "// staging login is <value>" written as a comment line of a template inside a literal: the same
+        # sentence as in a real comment, so the same evidence as there (no dictionary word in the value)
+        prose_sig = prose_assign = True
+        ev.append(("prose_signal", 3))
     if prose_assign and prose_sig:
         ev.append(("prose_assignment", 2))
     if pair == "second" and prose_sig:
@@ -931,7 +1219,10 @@ def _evidence(c: Candidate, f: dict) -> None:
             ev.append(("named_like_secret", -2))    # jicofo_secret_test, dockerhubPassword: names
     if c.encoding and dec and dec_cls not in F.HARMLESS_DECODED:
         ev.append(("encoded_disguise", 1))
-    if rnd and sem == "none" and f.get("alpha") == "hex" and not prose and not c.encoding and not pos:
+    mixed_hex = _mixed_case_hex(c, f)
+    if mixed_hex:
+        ev.append(("mixed_case_hex", 4))     # no digest or constant: scrambled-case key material
+    elif rnd and sem == "none" and f.get("alpha") == "hex" and not prose and not c.encoding and not pos:
         ev.append(("anonymous_hex", -2))     # hex constants without any name: digests, primes, fixtures
     elif sem in ("neutral", "none", "id", "cred_hint") and rnd and not f.get("file_hash_ctx"):
         ev.append(("neutral_random", 1))
@@ -943,10 +1234,13 @@ def _evidence(c: Candidate, f: dict) -> None:
         ev.append(("letter_noise", 2))        # obfuscated random letters: vowels present, pairs impossible
     if f.get("value_under_cred") and not cred_ident and n >= 6 and secretish:
         ev.append(("value_under_cred", 2))
-    if sem == "metadata":
-        ev.append(("metadata_ident", -4))
-    if _hash_shaped(v, f) and _hash_context(c, f):
-        ev.append(("hash_context", -4))
+    if _not_a_digest(c, f):
+        ev.append(("not_a_digest", 4))         # the hash name is a disguise: the value is no digest encoding
+    elif not mixed_hex:
+        if sem == "metadata":
+            ev.append(("metadata_ident", -4))
+        if _hash_shaped(v, f) and _hash_context(c, f):
+            ev.append(("hash_context", -4))
     if f.get("spaces") and f.get("dict_share", 0) >= 0.6 and not any(ch.isdigit() for ch in v):
         ev.append(("sentence_form", -3))
     elif (f.get("spaces") and f.get("dict_share", 0) >= 0.4) or (f.get("dict_share", 0) >= 0.75 and not rnd
@@ -955,8 +1249,10 @@ def _evidence(c: Candidate, f: dict) -> None:
     passphrase_arg = pos == "password" and _passphrase(v)
     if passphrase_arg:
         ev.append(("positional_passphrase", 2))   # open_conn(host, port, user, "word.word.word"): consumed as a password
+    # the password slot of "login: <user> / <this>" after a credential signal holds passphrases built from words
+    # (snake_case, dotted, dashed), not identifiers: no name penalty there
     named = sem != "cred_strong" and not rnd and not f.get("gibberish") and f.get("shape") not in ("uuid",) \
-        and not passphrase_arg
+        and not passphrase_arg and not (pair == "second" and prose_sig)
     if named and (re.fullmatch(r"[a-z][a-z0-9]*(?:_[a-z][a-z0-9]*)+", v) and sum(ch.isdigit() for ch in v) <= 2
                   and f.get("dict_share", 0) >= 0.5
                   or (F.RE_DOTTED_IDENT.fullmatch(v) and "." in v and all(
@@ -967,7 +1263,10 @@ def _evidence(c: Candidate, f: dict) -> None:
         if (len(segs) >= 3 and sum(1 for s in segs if len(s) <= 4) > len(segs) / 2) or (
                 len(segs) >= 2 and any(s.lower() in KEY_NAME_PARTS for s in segs)):
             ev.append(("name_value", -3))          # NAME_part-part-part, group-1-pub: names, not phrases
-    if dec_cls == "plain" and not cred_ident:
+    hidden = _hidden_word(c, f, dec, dec_cls)
+    if hidden:
+        ev.append(("decoded_noise", 5))
+    elif dec_cls == "plain" and not cred_ident:
         ev.append(("decoded_plain", -4))
     il = (f.get("ident_orig") or "").lower()
     vl = v.lower()
@@ -1047,7 +1346,10 @@ def _decide_ip(c: Candidate, f: dict, P: Prof, value: str | None = None) -> None
         if ip.is_private:
             if ip.prefixlen <= 16 and re.search(r"(?i)docker|local|default|example|kube|pod|service|cni", ctx):
                 return _final(c, "SAFE", "local_default_net")
-            if not _deployment_config(c, f):
+            # a private range is the default of every VPC template, docker network and allowlist sample: it
+            # names no one's network unless the repo's own docs claim it (profile_own_net above). Only a single
+            # address (/32, /128) in a deployment value says as much as a private address does.
+            if not _deployment_config(c, f) or ip.num_addresses > 1:
                 return _ip_outside_config(c, ctx, "private_subnet_example")
             return _final(c, "SECRET", "private_subnet")
         addr = ip.network_address
@@ -1097,6 +1399,23 @@ def _test_host(labels: list[str]) -> bool:
     return False
 
 
+RE_API_VERSION = r"v\d+(?:(?:alpha|beta)\d+)?"
+
+
+def _api_group(h: str, c: Candidate) -> bool:
+    """A Kubernetes API group (apiVersion: monitoring.acme.io/v1, an apiGroups list, gvr("x.k8s.io", "v1beta1"))
+    is a reverse-DNS name space for resource kinds, never contacted: a scheme-less host followed by /vN, a value
+    under an apiGroups key, or a host literal whose next argument is a version."""
+    if re.search(r"(?i)api_?groups", f"{c.identifier} {c.key_path}"):
+        return True
+    lt = c.line_text or ""
+    if "/v" not in lt.lower() and not re.search(r"(?i)[\"']v\d", lt):
+        return False                  # cheap exit: no version on the line
+    e = re.escape(h)
+    return bool(re.search(r"(?i)(?<![/\w.-])" + e + r"/" + RE_API_VERSION + r"\b", lt)
+                or re.search(r"(?i)" + e + r"[\"']\s*,\s*[\"']" + RE_API_VERSION + r"[\"']", lt))
+
+
 def host_verdict(h: str, c: Candidate | None, f: dict, P: Prof) -> tuple[str, str]:
     """-> (SAFE|SECRET|H|N, rule) for a bare hostname."""
     h = h.lower().rstrip(".")
@@ -1116,6 +1435,8 @@ def host_verdict(h: str, c: Candidate | None, f: dict, P: Prof) -> tuple[str, st
         return "SAFE", "not_a_host"
     if len(labels) >= 3 and labels[0] in ("com", "org", "net", "io", "de", "edu", "gov", "uk", "fr"):
         return "SAFE", "package_name"
+    if c is not None and _api_group(h, c):
+        return "SAFE", "api_group"
     if h in P.pub:
         return "SAFE", "profile_public_exception"
     if P.ext_host(h):
@@ -1125,11 +1446,15 @@ def host_verdict(h: str, c: Candidate | None, f: dict, P: Prof) -> tuple[str, st
     if h in ("cluster.local", "svc.cluster.local", "home.arpa", "localdomain", "local", "internal", "lan",
              "corp", "intranet"):
         return "SAFE", "generic_internal_suffix"
-    if h in P.ihosts or P.in_zone(h):
-        return "SECRET", "profile_internal"
+    # the cloud metadata service and the docker host alias are the same name in every installation; a repo
+    # that calls them "internal" in its docs (SSRF notes, compose guides) does not make them its own hosts
     if h in WELL_KNOWN_INTERNAL_NAMES:
         return "SAFE", "well_known_internal_name"
+    if h in P.ihosts or P.in_zone(h):
+        return "SECRET", "profile_internal"
     local_suffix = bool(RE_LOCAL_SUFFIX.search(h))
+    if RE_AWS_SERVICE_PRINCIPAL.fullmatch(h):
+        return "SAFE", "aws_service_principal"
     if RE_PRIVATE_CLOUD.search(h) and not local_suffix:
         return "SECRET", "private_cloud_endpoint"
     if _test_host(labels):
@@ -1264,7 +1589,9 @@ def _decide_email(c: Candidate, f: dict, P: Prof) -> None:
     local = local.split("+")[0]
     labels = dom.split(".")
     reg = F.registrable(dom) if "." in dom else dom
-    if labels[-1] in ("example", "test", "invalid", "localhost", "local") or reg.startswith("example.") or \
+    # user@localhost.localdomain is delivered to the machine itself: a container or test mailbox, nobody's address
+    if labels[-1] in ("example", "test", "invalid", "localhost", "local", "localdomain") or "localhost" in labels \
+            or reg.startswith("example.") or \
             _test_host(labels) or \
             dom in ("example.com", "example.org", "example.net") or \
             re.match(r"(?:my|your|some|foo|bar)(?:company|domain|corp|org|site|server|host|mail)\b", reg) or \
@@ -1327,7 +1654,7 @@ def _person_on_line(c: Candidate, f: dict) -> bool:
     return False
 
 
-def _decide_phone(c: Candidate, f: dict, P: Prof) -> None:
+def _decide_phone(c: Candidate, f: dict, P: Prof, fi: FileInfo | None = None) -> None:
     v = c.value
     digits = re.sub(r"\D", "", v)
     if len(digits) < 7 or len(digits) > 15:
@@ -1342,8 +1669,34 @@ def _decide_phone(c: Candidate, f: dict, P: Prof) -> None:
         c.features["pii_fictional"] = True
         return _final(c, "SAFE", "fictional_context")
     if _person_on_line(c, f):
+        if f.get("role") == "test" and f.get("fmt") not in ("markdown", "text", "csv") and \
+                not _person_near(c, fi):
+            # phoneNumber: '(555) 201-7788' in a test of a phone formatter: the key says "phone", nothing says
+            # whose. A person's record carries a name or an address on its own or a neighbouring line (CSV row,
+            # JSON object); without one the number is judged like any phone without a person (phone_unknown)
+            return _grey(c, "phone_unknown", 3)
         return _final(c, "SECRET", "phone_person_context")
     return _grey(c, "phone_unknown", 3)
+
+
+RE_NAME_PAIR = re.compile(r"\b([A-ZÄÖÜ][a-zäöüß]+)\s+[A-ZÄÖÜ][a-zäöüß]+")
+RE_EMAIL_ANY = re.compile(r"[\w.+-]+@[\w-]+\.[\w.-]+")
+# "first_name": "Ada", lastName = 'Roe', name: Ada Roe: a record field holding a capitalised name
+RE_NAME_FIELD = re.compile(r"(?i:name|first|last|vorname|nachname|surname)\w*[\"']?\s*[:=]>?\s*[\"']?[A-ZÄÖÜ][a-zäöüß]")
+
+
+def _person_near(c: Candidate, fi: FileInfo | None, radius: int = 4) -> bool:
+    """A first-name-led name, a name field or an email address on the phone's line or up to `radius` lines
+    around it."""
+    if fi is None or not c.line or not fi.line_starts:
+        return True                   # no file to look at: keep the line-based verdict
+    lo = max(1, c.line - radius)
+    hi = min(len(fi.line_starts), c.line + radius)
+    text = fi.text[fi.line_span(lo)[0]:fi.line_span(hi)[1]]
+    if RE_EMAIL_ANY.search(text) or RE_NAME_FIELD.search(text):
+        return True
+    firsts = F.wordlist("first_names")
+    return any(m.group(1).lower() in firsts for m in RE_NAME_PAIR.finditer(text))
 
 
 def _iban_ok(s: str) -> bool:
@@ -1380,6 +1733,20 @@ def _decide_iban(c: Candidate, f: dict, P: Prof) -> None:
     return _final(c, "SECRET", "personal_iban")
 
 
+_LINK_PART = r"(?:[^\[\]\n]|\[[^\[\]\n]*\])*"
+RE_DATE_OR_CVE = re.compile(r"(?i)\bcve-\d{4}-\d{4,}\b"
+                            r"|(?<!\d)(?:19|20)\d\d[-/.](?:0?[1-9]|1[0-2])[-/.](?:0?[1-9]|[12]\d|3[01])(?!\d)"
+                            r"|(?<!\d)(?:0?[1-9]|[12]\d|3[01])[./](?:0?[1-9]|1[0-2])[./](?:19|20)\d\d(?!\d)")
+
+
+def _link_text_credit(name: str, lt: str) -> bool:
+    """The name is part of a markdown link's text that points to a web page ("[Talk title - Jane Roe - 2019]
+    (https://...)"): a reading list crediting the author of a published article, not a contact record."""
+    if "](" not in lt or name not in lt:
+        return False
+    return bool(re.search(r"\[" + _LINK_PART + re.escape(name) + _LINK_PART + r"\]\(https?://", lt))
+
+
 def _decide_person(c: Candidate, f: dict, P: Prof) -> None:
     name = " ".join(c.value.split())
     low = name.lower()
@@ -1392,6 +1759,8 @@ def _decide_person(c: Candidate, f: dict, P: Prof) -> None:
     lt = c.line_text[:400] if c.line_text else ""
     if RE_LICENSE.search(lt):
         return _final(c, "SAFE", "license_author")   # @author / Copyright lines credit public authors, mail or not
+    if _link_text_credit(c.value, lt):
+        return _final(c, "SAFE", "link_credit")
     win = f.get("left", "")[-100:] + " " + f.get("right", "")[:80]
     if RE_FICTIONAL_CTX.search(win):
         c.features["pii_fictional"] = True
@@ -1404,8 +1773,10 @@ def _decide_person(c: Candidate, f: dict, P: Prof) -> None:
     if len(words) < 2 or all(w.lower() in common for w in words) or not all(w[:1].isupper() for w in words) \
             or (firsts and words[0].lower() not in firsts and not name_field):
         return _final(c, "SAFE", "not_a_name")
-    contact_on_line = bool(re.search(r"[\w.+-]+@[\w-]+\.[\w.-]+|\+?\d[\d ()/-]{7,}\d", win)) or bool(
-        RE_ADDRESS_HINT.search(win))
+    # dates and CVE ids are digit runs with dashes too, but no way to reach anyone (changelogs, result tables)
+    win_nd = RE_DATE_OR_CVE.sub(" ", win)
+    contact_on_line = bool(re.search(r"[\w.+-]+@[\w-]+\.[\w.-]+|\+?\d[\d ()/-]{7,}\d", win_nd)) or bool(
+        RE_ADDRESS_HINT.search(win_nd))
     if RE_PERSON_CTX.search(win + " " + c.identifier + " " + c.key_path) or contact_on_line or \
             f.get("fmt") == "csv" or (lt.lstrip().startswith("|") and lt.count("|") >= 3):
         c.features["pii_person"] = True
@@ -1453,7 +1824,8 @@ def _decide_url(c: Candidate, f: dict, P: Prof) -> None:
     if ui and ":" in ui:
         pw = ui.split(":", 1)[1]
         p0 = m.start("userinfo") + ui.index(":") + 1
-        if pw and not _is_placeholder(pw, {}) and not _is_example(pw, {}):
+        if pw and not _is_placeholder(pw, {}) and not _is_example(pw, {}) and \
+                _url_password_plausible(pw, ui.split(":", 1)[0]):   # same test as the url_password rule
             narrow.append((p0, p0 + len(pw), "url_cred"))
     host = m.group("host") or ""
     if host:
@@ -1584,6 +1956,13 @@ def _decide_kv(c: Candidate, f: dict, P: Prof, km) -> bool:
     p.features = F.compute(p, None, None)
     p.evidence = []
     _classify_generic(p, p.features, None)
+    pf = p.features
+    if p.tier == "H" and c.kind == "credential" and c.syntax_role == "prose" and f.get("fmt") == "text" \
+            and pf.get("alpha") == "hex" and len(val) >= 32 and pf.get("random") and pf.get("sem") == "neutral" \
+            and {r for r, _ in p.evidence} <= _CAL_PLAIN_RANDOM | {"cal:hex_key_under_neutral_name"}:
+        # the same class as hex_key_under_neutral_name in _calibration, written as one name=value token
+        p.evidence.append(("cal:hex_key_under_neutral_name", 0))
+        p.tier, p.verdict, p.verdict_source = "S", "SECRET", "rule"
     if p.tier in ("S", "H"):
         f["narrow"] = [(off, off + len(val), "credential")]
         c.evidence = list(p.evidence)
@@ -1665,7 +2044,11 @@ def classify_one(c: Candidate, fi: FileInfo | None, P: Prof, stats=None) -> None
         tf = {"shape": F.shape_of(tok), "decoded": F.try_decode(tok, F.alphabet_class(tok))[0]}
         if _is_placeholder(tok, tf) or _is_example(tok, tf) or F.RE_PLACEHOLDER.search(tok):
             return _final(c, "SAFE", "placeholder")
-        if not F.code_like(tok) and len(tok) >= 12 and (F.is_random(tok) or F.RE_TOKEN.match(tok)):
+        bearer = c.value[:m.start(1)].strip().lower() == "bearer"
+        if bearer and _jwt_header_only(tok):
+            return _final(c, "SAFE", "harmless_decoded")
+        if not F.code_like(tok) and len(tok) >= 12 and (F.is_random(tok) or F.RE_TOKEN.match(tok)) and (
+                not bearer or _bearer_plausible(tok)):
             f["narrow"] = [(m.start(1), m.end(1), "token")]
             return _final(c, "SECRET", "bearer")
     if kind in ("ip", "cidr"):
@@ -1675,7 +2058,7 @@ def classify_one(c: Candidate, fi: FileInfo | None, P: Prof, stats=None) -> None
     elif kind == "email":
         _decide_email(c, f, P)
     elif kind == "phone":
-        _decide_phone(c, f, P)
+        _decide_phone(c, f, P, fi)
     elif kind == "iban":
         _decide_iban(c, f, P)
     elif kind == "person":

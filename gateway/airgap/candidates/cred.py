@@ -198,7 +198,9 @@ _CLI_P = re.compile(r"""(?<![\w\-])-p(?:[ \t]++)?(?P<v>[^\s"'\-][^\s"']*+)""")
 # Windows-style switches ``tool.exe /user:alice /password:<v>`` and PowerShell ``ConvertTo-SecureString '<v>'``:
 # the plain-text argument of the SecureString conversion is a password by construction
 _SLASH_SWITCH = re.compile(r"""(?<![\w/:.\-])/(?P<flag>[A-Za-z][\w\-]{1,40}+):(?P<v>[^\s"'/:]{1,256}+)""")
-_SECURE_STRING = re.compile(r"""(?i)ConvertTo-SecureString[ \t]++(?:-String[ \t]++)?(?P<q>['"])"""
+# (PowerShell takes named switches in any order: ``-AsPlainText -Force '<v>'`` is the same call)
+_SECURE_STRING = re.compile(r"""(?i)ConvertTo-SecureString[ \t]++(?:-(?:AsPlainText|Force)[ \t]++)*+"""
+                            r"""(?:-String[ \t]++)?(?P<q>['"])"""
                             r"""(?P<v>[^'"\r\n]{1,256}+)(?P=q)""")
 _CLI_P_CTX = re.compile(r"(?:(?<![\w-])-u|--user|mysql|mysqldump|mysqladmin|sshpass|mariadb|-U)", re.I)
 _XML_EL = re.compile(r"<(?P<tag>[\w:.\-]{2,60}+)(?:[ \t][^<>\r\n]*+)?>(?P<v>[^<>\r\n]{4,512}+)</(?P=tag)>")
@@ -212,6 +214,8 @@ _SQL_PW = re.compile(r"""(?i)(?<![\w])(?:identified[ \t]++by|with[ \t]++(?:encry
 # key=value pairs embedded in literals, config values, comments and prose (query strings, cookies, k=v lines)
 _KV_PAIR = re.compile(r"""(?<![\w.\-%$])(?P<k>[A-Za-z_][\w.\-]{0,60}+)[ \t]*+=[ \t]*+(?P<v>[^;&\s"'`,)\]}<>(\[{]{4,}+)""")
 _KV_TIGHT = re.compile(r"""(?<![\w.\-%$:/])(?P<k>[A-Za-z_][\w.\-]{0,60}+):(?P<v>[^\s:/;'"`,)\]}<>{(\[]{8,}+)""")
+_QARRAY = re.compile(r"""\[[ \t]*+((?:"[^"\\\r\n]{4,256}+"[ \t]*+,[ \t]*+){0,15}+"[^"\\\r\n]{4,256}+")[ \t]*+\]""")
+_QELEM = re.compile(r'"([^"]*)"')
 _KV_COLON = re.compile(r"""[ \t]*+(?P<k>[A-Za-z_][\w.\-]{0,60}+)[ \t]*+:[ \t]++(?P<v>[^\s;'"`,]{4,}+)[ \t]*+$""")
 
 
@@ -264,6 +268,14 @@ def _g3_text(fi: FileInfo, idx: TokIndex, out: list, w: Watch) -> None:
         if op == ":" and p < n and text[p] == ":":
             continue
         le = text.find("\n", p)
+        if op == ":" and p < n and text[p] == "[":
+            # "tokens":["...","..."] in JSON text no lexer parsed (a JSON body folded over the lines of a YAML
+            # string, JSON in a comment or a doc): every string element is a value of the credential key
+            am = _QARRAY.match(text, p, n if le < 0 else le)
+            if am:
+                for em in _QELEM.finditer(text, am.start(1), am.end(1)):
+                    out.append(_cand(fi, em.start(1), em.end(1), _C, "G3", ident=key))
+                continue
         v = _value_at(text, p, n if le < 0 else le)
         if v is None:
             continue
@@ -510,6 +522,30 @@ _CURL_U = re.compile(r"""(?<![\w\-])(?:-u|--user|--proxy-user)(?:[ \t]++|=)["']?
 _NETRC = re.compile(r"""(?<![\w\-])(?:password|passwd)[ \t]++(?P<pw>[^\s'"]++)""")
 _PGPASS = re.compile(r"""(?m)^(?P<h>[^:\s#]{1,253}+):(?P<p>[0-9]{1,5}+|\*):(?P<d>[^:\s]{1,128}+):"""
                      r"""(?P<u>[^:\s]{1,128}+):(?P<pw>[^\s]{1,256}+)[ \t]*$""")
+_CURL_CMD = re.compile(r"(?i)\bcurl(?:\.exe)?\b")
+_LINE_CONT = ("\\", "`", "^")
+
+
+def _curl_command(text: str, pos: int) -> bool:
+    """-u / --user NAME:PASSWORD is curl's credential flag. Other tools reuse the flag for other pairs
+    (docker run -u 1000:1000 is uid:gid, kubectl --user=system:node is a user name), so the pair counts only
+    when the command it belongs to is curl: this line, or the lines it continues (trailing \\, ` or ^)."""
+    ls = text.rfind("\n", 0, pos) + 1
+    le = text.find("\n", pos)
+    if _CURL_CMD.search(text, ls, len(text) if le < 0 else le):
+        return True
+    for _ in range(12):
+        if ls == 0:
+            return False
+        pe = ls - 1
+        ps = text.rfind("\n", 0, pe) + 1
+        prev = text[ps:pe].rstrip()
+        if not prev.endswith(_LINE_CONT):
+            return False
+        if _CURL_CMD.search(prev):
+            return True
+        ls = ps
+    return False
 
 
 def _g4(fi: FileInfo, idx: TokIndex, out: list, w: Watch) -> None:
@@ -540,7 +576,7 @@ def _g4(fi: FileInfo, idx: TokIndex, out: list, w: Watch) -> None:
     if "-u" in text or "--user" in text or "--proxy-user" in text:
         for m in _CURL_U.finditer(text):
             s, e = m.span("pw")
-            if e - s >= 1:
+            if e - s >= 1 and _curl_command(text, m.start()):
                 out.append(_cand(fi, s, e, "url_cred", "G4", ident="password", role="cli_arg"))
     netrc = "netrc" in fi.rel.lower()
     if netrc or "machine " in text:
@@ -880,8 +916,20 @@ _B64_RUN = re.compile(r"[A-Za-z0-9+/=]{4,}+")
 _ESC_NL = re.compile(r"(?:\\+[rn])+")
 _PUTTY = re.compile(r"PuTTY-User-Key-File-\d+:")
 _PUTTY_PRIV = re.compile(r"Private-Lines:[ \t]*(\d{1,4})")
-_PUTTY_MAC = re.compile(r"Private-MAC:[ \t]*([0-9a-fA-F]{16,}+)")
 _PEM_MAX_LINES = 400
+_CODE_WORD = re.compile(r"[A-Za-z0-9]{2,}")
+
+
+def _code_beside(text: str, s: int, e: int, runs) -> bool:
+    """A body line holds its base64 run and nothing else but quotes, concatenation and \\n escapes; a word
+    beside a short run (join($parts), chunk_split($s, 64)) means the line is code that follows a lone BEGIN
+    marker, not key material."""
+    rest, pos = [], s
+    for rs, re_ in runs:
+        rest.append(text[pos:rs])
+        pos = re_
+    rest.append(text[pos:e])
+    return bool(_CODE_WORD.search(_ESC_NL.sub(" ", "".join(rest))))
 
 
 def _pem_line_runs(text: str, s: int, e: int):
@@ -924,6 +972,8 @@ def _g12(fi: FileInfo, idx: TokIndex, out: list, w: Watch) -> None:
                 for piece in _ESC_NL.split(text[m.end():rest_end]):
                     if piece and ":" not in piece:
                         for r in _B64_RUN.finditer(piece):
+                            if r.end() - r.start() < 16 and (piece[:r.start()] + piece[r.end():]).strip(" \t\"'`"):
+                                continue         # "-----BEGIN ...-----\n" . join(...): code, not a body piece
                             out.append(_cand(fi, pos + r.start(), pos + r.end(), "private_key", "G12",
                                              group=group))
                     pos += len(piece)
@@ -954,9 +1004,7 @@ def _g12(fi: FileInfo, idx: TokIndex, out: list, w: Watch) -> None:
                     for rs, re_ in _pem_line_runs(text, s, be):
                         out.append(_cand(fi, rs, re_, "private_key", "G12", group=group))
                     pos = e if e < len(text) else -1
-            mm = _PUTTY_MAC.search(text, m.end(), m.end() + 40000)
-            if mm:
-                out.append(_cand(fi, mm.start(1), mm.end(1), "private_key", "G12", group=group))
+            # Private-MAC is a checksum over the file, not key material: knowing it reveals nothing of the key
 
 
 def _pem_body(fi: FileInfo, le: int, group: str, out: list) -> None:
@@ -991,6 +1039,8 @@ def _pem_body(fi: FileInfo, le: int, group: str, out: list) -> None:
             if empties > 2 or em:
                 return
             continue
+        if max(re_ - rs for rs, re_ in runs) < 16 and _code_beside(text, s, body_end, runs):
+            return                               # the marker had no body here: this is the next line of code
         empties = 0
         for rs, re_ in runs:
             out.append(_cand(fi, rs, re_, "private_key", "G12", group=group))
@@ -999,6 +1049,68 @@ def _pem_body(fi: FileInfo, le: int, group: str, out: list) -> None:
 
 
 # ================================================================================ driver and plain-text scan
+
+_JSON_ESC = re.compile(r'\\(?:u[0-9a-fA-F]{4}|["\\/nrtbf])')
+_JSON_SIMPLE = {'"': '"', "\\": "\\", "/": "/", "n": "\n", "r": "\r", "t": "\t", "b": " ", "f": " "}
+_ESC_MIN = 64              # escaped quotes / line breaks a text needs before its unescaped view is scanned
+
+
+def _g3_escaped(fi: FileInfo, idx: TokIndex, out: list, w: Watch) -> None:
+    """Keyword assignments and URL passwords in the JSON-unescaped view of a restricted file (a dump of records
+    whose fields hold whole documents: ``"body": "...\\n$password=\\"...\\";\\n..."``). The escapes hide the
+    quotes and line ends the G3 patterns need, and restricted files have no lexer to undo them. A hit counts only
+    where the value contains no escape, so its unescaped text is its own source text."""
+    import bisect
+    import dataclasses
+    import time
+    text = fi.text
+    if text.count('\\"') + text.count("\\n") < _ESC_MIN:
+        return
+    t0 = time.monotonic()
+    parts: list[str] = []
+    dpos: list[int] = []                      # (decoded, source) offsets where an escape starts and ends
+    rpos: list[int] = []
+    p = d = 0
+    for m in _JSON_ESC.finditer(text):
+        s = m.start()
+        if s > p:
+            parts.append(text[p:s])
+            d += s - p
+        g = m.group()
+        ch = (chr(int(g[2:], 16)) if g[1] == "u" else _JSON_SIMPLE[g[1]])
+        if g[1] == "u" and (ch in "\r\n" or not ch.isprintable()):
+            ch = " "                          # one char per escape; only the short forms break lines
+        dpos.append(d)
+        rpos.append(s)
+        parts.append(ch)
+        d += 1
+        p = m.end()
+        dpos.append(d)
+        rpos.append(p)
+    parts.append(text[p:])
+    dec = "".join(parts)
+    w.end += time.monotonic() - t0            # the linear decoding pass does not eat the scan's budget
+    view = dataclasses.replace(fi, text=dec, line_starts=[])
+    found: list = []
+    _g3_text(view, TokIndex([]), found, w)
+    if "://" in dec:
+        for m in _URL_CRED.finditer(dec):
+            if not w.ok():
+                break
+            found.append(_cand(view, m.start("pw"), m.end("pw"), "url_cred", "G3", ident="url_password"))
+
+    def src(x: int) -> int:
+        i = bisect.bisect_right(dpos, x) - 1
+        return x if i < 0 else rpos[i] + (x - dpos[i])
+
+    for c in found:
+        s = src(c.start)
+        e = s + (c.end - c.start)
+        if text[s:e] != c.value:
+            continue                          # the value spans an escape: no clean source span
+        out.append(Candidate(fi.rel, s, e, c.value, c.kind, set(c.generators), c.syntax_role,
+                             identifier=c.identifier))
+
 
 _FULL = (("G1", _g1), ("G1g", _g1_gaps), ("G3", _g3_tokens), ("G2", _g2), ("G3t", _g3_text), ("G4", _g4), ("G5", _g5_tokens),
          ("G6", _g6), ("G9", _g9), ("G12", _g12))
@@ -1010,7 +1122,7 @@ def generate(fi: FileInfo, tokens: list[Token], budget: float | None = None,
     idx = index if index is not None else TokIndex(tokens)
     out: list[Candidate] = []
     if fi.restricted:
-        steps = (("G2", _g2), ("G5w", None), ("G12", _g12))
+        steps = (("G2", _g2), ("G5w", None), ("G12", _g12), ("G3e", _g3_escaped))
     else:
         steps = _FULL + (("G5r", None),)
     for name, fn in steps:

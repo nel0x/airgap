@@ -121,6 +121,8 @@ class Client:
             self.tpm_share = min(1.0, max(0.1, env_float("GATEWAY_TPM_SHARE", TPM_SHARE)))
             self._rq = _Bucket(env_float("GATEWAY_RPM", 10), now)
             self._tk = _Bucket(env_float("GATEWAY_TPM", 50000) * self.tpm_share, now)
+            # start half full: a full bucket plus one minute of refill would allow twice the share in minute one
+            self._tk.level = self._tk.cap * 0.5
             self._blocked_until = 0.0
             cache = env("GATEWAY_CACHE_DIR")
             self._cache = Path(cache) if cache else None
@@ -500,7 +502,22 @@ class _Prompt:
         self.windows: list[tuple[str, list[tuple[int, int]]]] = []    # (file, ranges)
 
 
-def _build_prompt(items: list[_Item], files: dict[str, FileInfo], profile: RepoProfile | None) -> _Prompt:
+CTX_RADIUS = 5      # lines shown before and after a value in the first verdict (env GATEWAY_CTX); see VOTE_RADII
+CTX_WIDTH = 160
+
+
+def _ctx_radius() -> int:
+    try:
+        return max(0, min(12, int(env("GATEWAY_CTX") or CTX_RADIUS)))
+    except ValueError:
+        return CTX_RADIUS
+
+
+def _build_prompt(items: list[_Item], files: dict[str, FileInfo], profile: RepoProfile | None,
+                  radius: int | None = None) -> _Prompt:
+    """radius None = the configured context; 0 = the value's line alone (plus a comment directly above it)."""
+    if radius is None:
+        radius = _ctx_radius()
     p = _Prompt()
     p.items = items
     out = [_HEAD + _profile_block(profile)]
@@ -510,16 +527,27 @@ def _build_prompt(items: list[_Item], files: dict[str, FileInfo], profile: RepoP
         if it.file != last:
             out.append(f"FILE {it.file}")
             last = it.file
-        note = _comment_above(files.get(first.file), first.line)
-        if note:
-            out.append(f"    {_short(note, 160)}")
+        fi = files.get(first.file)
         s = f"[{n}] {_mark(first)}"
         if first.decoded and first.decoded != first.value:
             s += f"   (decodes to: {_short(first.decoded, 80)})"
-        more = [c.value for c in it.reps[1:] if c.value != first.value]
-        if more:
-            s += "   (same pattern: " + ", ".join(f"«{_short(v, 48)}»" for v in more) + ")"
-        out.append(s)
+        if radius and fi is not None and 1 <= first.line <= len(fi.line_starts):
+            lo, hi = max(1, first.line - radius), min(len(fi.line_starts), first.line + radius)
+            for ln in range(lo, hi + 1):
+                if ln == first.line:
+                    out.append(s)
+                else:
+                    t = fi.line_text(ln).strip()
+                    if t:
+                        out.append(f"      {t[:CTX_WIDTH]}")
+        else:
+            note = _comment_above(fi, first.line)
+            if note:
+                out.append(f"    {_short(note, 160)}")
+            more = [c.value for c in it.reps[1:] if c.value != first.value]
+            if more:
+                s += "   (same pattern: " + ", ".join(f"«{_short(v, 48)}»" for v in more) + ")"
+            out.append(s)
         p.windows.append((first.file, [(first.line, first.line)]))
     out.append(_TAIL)
     p.text = "\n".join(out)
@@ -612,10 +640,14 @@ MT_ITEM, MT_BASE = 1100, 2500      # per judged value and per request (env: GATE
 EXPECTED_SHARE = 0.65              # share of the limit a thinking request is expected to use (rate limiter)
 
 
-def _max_tokens(n: int, think: bool = True) -> int:
+MT_WIDE = 1.6                      # factor for prompts with 5 or more context lines (their thinking is longer)
+
+
+def _max_tokens(n: int, think: bool = True, radius: int = 0) -> int:
     if not think:
         return 12 * n + 100
-    return int(env_float("GATEWAY_MT_ITEM", MT_ITEM)) * n + int(env_float("GATEWAY_MT_BASE", MT_BASE))
+    mt = int(env_float("GATEWAY_MT_ITEM", MT_ITEM)) * n + int(env_float("GATEWAY_MT_BASE", MT_BASE))
+    return int(mt * MT_WIDE) if radius >= 5 else mt
 
 
 # --------------------------------------------------------------------------------------------- judge
@@ -644,29 +676,39 @@ def judge(client: Client, clusters: list[Cluster], cands: list[Candidate], files
                                       left / THINK_REQUEST_S * client.max_parallel)))
         batches = _make_batches(items, max_requests, mode if mode in ("auto", "on", "off") else "auto")
         asked = sum(len(b) for b, _ in batches)
+        # The short requests without thinking go first: queued behind the thinking ones they would be the
+        # first to find the time used up. Then the first vote of every item, then the further votes.
+        jobs: list[tuple[list[_Item], bool, int | None]] = [(b, t, None if t else 0) for b, t in batches]
+        jobs.sort(key=lambda j: j[1])
+        voted = _vote_items(items, batches, max_requests - len(batches))
+        for chunk in _chunks(voted, BATCH_MAX):
+            jobs += [(chunk, True, r) for r in VOTE_RADII[1:]]
         log(f"mellum judge items={len(items)} batches={len(batches)} thinking={sum(1 for _, t in batches if t)} "
-            f"asked={asked} unasked={len(items) - asked}")
+            f"asked={asked} unasked={len(items) - asked} voted={len(voted)}")
         extras_seen: set[tuple[str, int, str]] = set()
+        votes: dict[str, list[str]] = {}
 
-        def run(job: tuple[list[_Item], bool]) -> tuple[dict[str, str], list[tuple[str, int, str]]]:
-            return _run_batch(client, job[0], files, profile, think=job[1])
+        def run(job) -> tuple[dict[str, str], list[tuple[str, int, str]]]:
+            return _run_batch(client, job[0], files, profile, think=job[1], radius=job[2])
 
-        # the short requests without thinking go first: queued behind the thinking ones they would be the
-        # first to find the time used up (verdicts are keyed by cluster, so the order of the results is free)
-        batches.sort(key=lambda b: b[1])
         with ThreadPoolExecutor(max_workers=client.max_parallel) as pool:
-            futures = [pool.submit(run, b) for b in batches]
+            futures = [pool.submit(run, j) for j in jobs]
             for fut in futures:
                 try:
                     verdicts, extras = fut.result()
                 except Exception as exc:  # noqa: BLE001
                     log(f"mellum batch failed: {type(exc).__name__}", "warn")
                     continue
-                res.verdicts.update(verdicts)
+                for key, v in verdicts.items():
+                    votes.setdefault(key, []).append(v)
                 for e in extras:
                     if e not in extras_seen:
                         extras_seen.add(e)
                         res.extras.append(e)
+        for key, vs in votes.items():
+            v = _combine(vs)
+            if v:
+                res.verdicts[key] = v
         res.usage_tokens = client.usage_tokens - start_usage
         log(f"mellum judge verdicts={len(res.verdicts)} extras={len(res.extras)} tokens={res.usage_tokens} "
             f"requests={client.requests}")
@@ -675,30 +717,78 @@ def judge(client: Client, clusters: list[Cluster], cands: list[Candidate], files
     return res
 
 
+VOTES = 3                  # verdicts per value when the request budget allows (env GATEWAY_VOTES: 1 or 3)
+# Context lines of the first, second and third verdict. Measured against the labels on 2 863 tier-H clusters
+# (cost = 1.7 x secret weight lost + decoys damaged): the line alone 1396, 3 lines 1398, 5 lines 1232, 8 lines
+# 1590 (longer thinking, more answers cut off); the majority of {5 lines, line alone, 3 lines} 1042. No single
+# prompt is clearly best, three different views of the same value are: so the first verdict uses the best
+# single view and the two further ones the views that disagree with it most usefully.
+VOTE_RADII = (5, 0, 3)
+LOOP = "LOOP"              # the thinking used up its tokens without an answer
+
+
+def _vote_items(items: list[_Item], batches: list[tuple[list[_Item], bool]], spare_requests: int) -> list[_Item]:
+    """The items that get a second and a third verdict, each from a prompt with more context, in priority order.
+
+    Measured on the tier-H clusters of 45 labelled repos: the majority of three verdicts (3, 5 and 8 lines of
+    context) cost a fifth less than the best single one. Two further requests per batch, so only as far as the
+    request budget goes; an item either gets all three verdicts or keeps its first."""
+    try:
+        want = int(env("GATEWAY_VOTES") or VOTES)
+    except ValueError:
+        want = VOTES
+    if want < 3 or spare_requests < 2:
+        return []
+    thinking = {id(it) for b, t in batches if t for it in b}
+    pool = [it for it in items if id(it) in thinking]
+    return pool[:(spare_requests // 2) * BATCH_MAX]
+
+
+def _combine(votes: list[str]) -> str:
+    """Majority of three; two verdicts must agree on SAFE; a thinking loop counts as SECRET (fail closed).
+    '' = no verdict."""
+    if not votes:
+        return ""
+    secret = sum(1 for v in votes if v != "SAFE")
+    if len(votes) >= 3:
+        masked = 2 * secret > len(votes)
+    elif len(votes) == 2:
+        masked = secret > 0
+    else:
+        masked = votes[0] != "SAFE"
+    if not masked:
+        return "SAFE"
+    # masked either way; only a verdict the model really gave counts as a confirmed secret for propagation
+    return "SECRET" if "SECRET" in votes else ""
+
+
 def _run_batch(client: Client, batch: list[_Item], files: dict[str, FileInfo], profile: RepoProfile,
-               depth: int = 0, think: bool = True) -> tuple[dict[str, str], list[tuple[str, int, str]]]:
+               depth: int = 0, think: bool = True, radius: int | None = None
+               ) -> tuple[dict[str, str], list[tuple[str, int, str]]]:
+    """-> ({cluster key: SECRET | SAFE | LOOP}, verified '+' lines)."""
     if not batch:
         return {}, []
     if not think and not client.nothink_ok:
         think = True
-    prompt = _build_prompt(batch, files, profile)
-    mt = _max_tokens(len(batch), think)
+    if radius is None:
+        radius = _ctx_radius()
+    prompt = _build_prompt(batch, files, profile, radius)
+    mt = _max_tokens(len(batch), think, radius)
     text = client.complete(prompt.text, mt, think)
     if text is None and not think and not client.nothink_ok:     # the switch was rejected: ask the normal way
-        return _run_batch(client, batch, files, profile, depth, True)
+        return _run_batch(client, batch, files, profile, depth, True, radius)
     if text == "":
         # The thinking used up a generous max_tokens without an answer: a loop over one item. Asking again with
-        # more tokens only burns them (one such batch cost 57k tokens). So: halve the batch once, and judge
-        # whatever still loops without thinking.
+        # more tokens only burns them (one such batch cost 57k tokens). So: halve the batch once. What still
+        # loops gets no verdict and is masked: measured, the values a batch loops over are secrets more often
+        # than the rest, and an answer forced without thinking was worse than none.
         if think and len(batch) > 1 and depth < 1:
             half = len(batch) // 2
-            v1, e1 = _run_batch(client, batch[:half], files, profile, depth + 1, think)
-            v2, e2 = _run_batch(client, batch[half:], files, profile, depth + 1, think)
+            v1, e1 = _run_batch(client, batch[:half], files, profile, depth + 1, think, radius)
+            v2, e2 = _run_batch(client, batch[half:], files, profile, depth + 1, think, radius)
             v1.update(v2)
             return v1, e1 + e2
-        if think and client.nothink_ok:
-            return _run_batch(client, batch, files, profile, depth + 1, False)
-        return {}, []
+        return ({it.cluster.key: LOOP for it in batch} if think else {}), []
     if text is None:
         return {}, []
     nums, plus = parse_answer(text, len(batch))

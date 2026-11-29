@@ -280,6 +280,13 @@ def _ssh_remote(fi: FileInfo, s: int, e: int, v: str) -> bool:
     return bool(_SSH_CMD.search(fi.text[max(ls, s - 200):s]))
 
 
+def _public_host(h: str) -> bool:
+    """A host of a public SaaS / code hosting / cloud provider: the same list rules.host_verdict keeps."""
+    h = h.lower().rstrip(".")
+    pub = F.wordlist("public_domains")
+    return h in pub or F.registrable(h) in pub
+
+
 def _spans_for(c: Candidate, files: dict[str, FileInfo], confirmed: bool | None = None) -> list[MaskSpan]:
     """MaskSpans of one SECRET candidate. ``confirmed`` (default: the candidate has a real verdict, not a
     fail-closed one) limits where audit A6 may repeat an uncertain mask."""
@@ -305,6 +312,8 @@ def _spans_for(c: Candidate, files: dict[str, FileInfo], confirmed: bool | None 
         narrow = [(v.rindex("@") + 1, len(v), "host")]      # login@host:path names a host, not a mailbox
         if c.features is not None:
             c.features["narrow"] = narrow                   # keeps the full text out of value propagation
+        if _public_host(v[narrow[0][0]:]):
+            return []       # git@<public code host>:org/repo names nobody's own infrastructure (rules: public_domain)
     if not narrow and kind in ("ip", "cidr"):
         m = re.match(r"\[?([0-9a-fA-F:.]+(?:/\d{1,3})?)", v)
         if m and m.group(1) != v:

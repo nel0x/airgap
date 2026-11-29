@@ -3,8 +3,8 @@
 Order of work:
   A3  spans.normalize (one line, merged, escape-safe)
   A6  scorer-equivalent leak check: every further occurrence of a masked value (or its decoded form) in the
-      same file is masked too; in code files a value masked only fail-closed is repeated only inside lexer
-      tokens (literals, comments, config values), never in code
+      same file is masked too; a value masked only fail-closed is not repeated at all (GATEWAY_A6_UNCONFIRMED),
+      nor is a value too plain to be the same secret elsewhere (short, dictionary word: GATEWAY_A6_SPECIFIC)
   JS  .js/.mjs/.cjs cannot be parsed in the image: spans must sit inside string literal contents or comments
   A7  parse audit for .py/.json/.toml/.yaml/.yml with every span replaced by "0" exactly like the scorer;
       repair: narrow the span to its inner value, last resort drop it (a parse failure costs the whole file's
@@ -37,6 +37,7 @@ from pathlib import PurePosixPath
 
 from . import io as aio
 from . import spans as spans_mod
+from .decide import _specific
 from .model import FileInfo, MaskSpan
 from .restore import Matcher
 from .util import env, log
@@ -58,6 +59,8 @@ MAX_PARSES_PER_FILE = 120
 MIN_OCC_LEN = 4          # A6 does not chase occurrences of values shorter than this
 WHOLE_TOKEN_BELOW = 8    # shorter values: only occurrences delimited by non-word chars
 A6_LIMIT_ENV = "GATEWAY_A6_LIMIT"   # "0": repeat unconfirmed masks everywhere in code too (ablation switch)
+A6_UNCONFIRMED_ENV = "GATEWAY_A6_UNCONFIRMED"   # none (default) | tokens: the earlier code-tokens-only repeat
+A6_SPECIFIC_ENV = "GATEWAY_A6_SPECIFIC"         # on (default) | off: repeat plain values (short, words) too
 
 
 def ext_of(rel: str) -> str:
@@ -175,11 +178,24 @@ def _occurrences(text: str, forms: dict):
 def _a6_expand(spans, by_rel, forbidden, stats=None) -> int:
     """Every further occurrence of a masked value (or its decoded form) in the same file is masked too.
 
-    In code files with lexer tokens an ADDITIONAL occurrence of a value that is masked only fail-closed
-    (no confirmed span of it in this file) is masked only inside a literal / comment / config token, never
-    in code (a short value can sit inside a longer identifier). The original spans are never touched."""
+    A value that is masked only fail-closed (no confirmed span of it in this file) is not repeated: such a
+    mask is a guess, most guesses are not secrets, and a repeat costs one changed line per occurrence while it
+    can save at most the one secret (decide does not propagate fail-closed values either, spec 8.9). Measured
+    on the tuning folds without Mellum2: about a third of all damaged lines came from these repeats, against
+    one leaked secret. With GATEWAY_A6_UNCONFIRMED=tokens such a value is repeated as before: in code files
+    with lexer tokens only inside a literal / comment / config token, never in code (a short value can sit
+    inside a longer identifier), elsewhere everywhere.
+
+    Nor is a value repeated that decide would not propagate either (decide._specific: shorter than 6
+    characters, a dictionary word, a common credential or placeholder, a short number): such a value further
+    down the file is that word again (a function name, a heading, a project name), not the secret; a wrong
+    mask of it is multiplied by every occurrence. Labelled secrets of that kind that occur twice in their file
+    are rare (2 on the tuning folds, against dozens of lines changed by these repeats). The original spans
+    are never touched."""
     added = 0
     limit_on = (env(A6_LIMIT_ENV, "1").strip() or "1") != "0"
+    skip_unconfirmed = limit_on and (env(A6_UNCONFIRMED_ENV, "none").strip().lower() or "none") != "tokens"
+    only_specific = env(A6_SPECIFIC_ENV, "on").strip().lower() != "off"
     # ident (default): a name-like value (identifier-shaped, not random) is never repeated into code outside
     # literals and comments, confirmed or not (there it is a name); "confirmed" = only unconfirmed values are limited,
     # "tokens" = nothing is repeated outside tokens. Measured: no additional leak on dev for any of the three.
@@ -204,6 +220,14 @@ def _a6_expand(spans, by_rel, forbidden, stats=None) -> int:
             budget = 20000
             new = []
             for form, tmpl, hits in _occurrences(text, forms):
+                if skip_unconfirmed and form not in confirmed:
+                    if stats is not None:
+                        stats["a6_unconfirmed"] += 1
+                    continue
+                if only_specific and not _specific(form):
+                    if stats is not None:
+                        stats["a6_plain"] += 1
+                    continue
                 L = len(form)
                 for i in hits:
                     if budget <= 0:
@@ -510,13 +534,12 @@ def _bleeds(by_rel: dict[str, FileInfo], spans: dict[str, list[MaskSpan]], only:
     work.sort(key=lambda w: w[:3])
     out = []
     end = None if budget_s is None else time.monotonic() + budget_s
-    for n, (_len, rel, line, ls, le, sps) in enumerate(work):
-        if n % 16 == 0:
-            now = time.monotonic()
-            if stop_at is not None and now > stop_at:
-                raise _OutOfTime
-            if end is not None and now > end:
-                break
+    for _len, rel, line, ls, le, sps in work:
+        now = time.monotonic()               # per line: one diff of a long line can take a large part of a second
+        if stop_at is not None and now > stop_at:
+            raise _OutOfTime
+        if end is not None and now > end:
+            break
         fi = by_rel[rel]
         if seen is not None:
             seen.add((rel, line))

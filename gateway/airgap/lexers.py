@@ -26,6 +26,24 @@ _WS = " \t\r\n"
 # emit helpers
 # ---------------------------------------------------------------------------------------------
 _PAIR = re.compile(r"(?:export[ \t]+)?([A-Za-z_][\w.\-]*)[ \t]*(?:=(?!=)|:(?=[ \t]))[ \t]*")
+# ``"abc" + "def"``: string literals joined with '+' (a value split in two to hide it). Inside a config text held by
+# a code literal the pair reader would see one value from the first to the last quote; the pieces are emitted as
+# literals of their own so that the split generator (G8) joins them and decides them as one value.
+_QCAT = re.compile(r"""(?P<q>["'])[^"'\\\r\n]*+(?P=q)(?:[ \t]*+\+[ \t]*+(?P=q)[^"'\\\r\n]*+(?P=q))++""")
+_QCAT_PIECE = {q: re.compile(q + r"([^\"'\\\r\n]*+)" + q) for q in ('"', "'")}
+
+
+def _concat_pieces(text: str, s: int, e: int) -> list[tuple[int, int, str]] | None:
+    """(start, end, quote) of each piece when text[s:e] (a trailing ',' or ';' allowed) is a '+' chain of quoted
+    literals with at least two non-empty pieces, else None."""
+    while e > s and text[e - 1] in ",; \t":
+        e -= 1
+    m = _QCAT.fullmatch(text, s, e)
+    if m is None:
+        return None
+    q = m.group("q")
+    out = [(pm.start(1), pm.end(1), q) for pm in _QCAT_PIECE[q].finditer(text, s, e) if pm.end(1) > pm.start(1)]
+    return out if len(out) >= 2 else None
 
 
 def _has_break(text: str, s: int, e: int) -> bool:
@@ -52,6 +70,11 @@ def _emit_lit(out: list, text: str, s: int, e: int, ident: str, quote: str, raw:
         if pairs:
             pm = _PAIR.match(text, ps, pe)
             if pm and pm.end() < pe:
+                pieces = _concat_pieces(text, pm.end(), pe)
+                if pieces is not None:
+                    for cs, ce, cq in pieces:
+                        out.append(Token(cs, ce, "string_literal", pm.group(1), kp, cq, raw, g))
+                    continue
                 vs, ve, q = pm.end(), pe, ""
                 if ve - vs >= 2 and text[vs] in "\"'" and text[ve - 1] == text[vs]:
                     q = text[vs]
@@ -2424,6 +2447,7 @@ _EMB_PLAIN = re.compile(r"""(?<![\w$@.\-\\])(?:(?P<q>["'])(?P<qk>""" + _EMB_KEY 
 _EMB_ESC = re.compile(r"""(?<![\w$@.\-])(?:\\(?P<q>["'])(?P<qk>""" + _EMB_KEY + r""")\\(?P=q)|(?P<k>""" + _EMB_KEY
                       + r"""))[ \t]*(?::|=(?!=))[ \t]*\\(?P<vq>["'])""")
 _EMB_MAX = 512
+_EMB_CAT = re.compile(r"[ \t]*\+[ \t]*")
 _EMB_TEXT_ROLES = ("comment", "prose")
 
 
@@ -2454,8 +2478,22 @@ def _emb_scan(text: str, s: int, e: int, esc: bool, own_q: str, out: list, seen:
         if (vs, ve) in seen:
             continue
         seen.add((vs, ve))
-        out.append(Token(vs, ve, "string_literal", m.group("qk") or m.group("k"), "", vq, False))
+        key = m.group("qk") or m.group("k")
+        out.append(Token(vs, ve, "string_literal", key, "", vq, False))
         pos = ve + len(term)
+        # ``key: "abc" + "def"``: each further piece of a '+' chain is a literal under the same key
+        while pos < e:
+            cm = _EMB_CAT.match(text, pos, e)
+            if cm is None or not text.startswith(term, cm.end()):
+                break
+            ps = cm.end() + len(term)
+            pe = text.find(term, ps, min(e, ps + _EMB_MAX + 1))
+            if pe <= ps or "\\" in text[ps:pe] or any(ch in text[ps:pe] for ch in " \t\r\n") or (
+                    not esc and vq in text[ps:pe]) or (ps, pe) in seen:
+                break
+            seen.add((ps, pe))
+            out.append(Token(ps, pe, "string_literal", key, "", vq, False))
+            pos = pe + len(term)
 
 
 def _embedded(out: list[Token], text: str) -> list[Token]:

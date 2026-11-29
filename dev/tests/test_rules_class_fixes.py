@@ -55,7 +55,7 @@ def test_hint_name_with_text_or_number_is_not_masked_by_rule(rel, text, value, g
     ("site.conf", "    server 10.31.7.42:8443;\n", "10.31.7.42:8443", "conf", ""),
     ("ha.yaml", "backup_endpoint: 172.20.14.9\n", "172.20.14.9", "yaml", "backup_endpoint"),
     ("ha.yaml", "backup_endpoint: fd3a:91c2:77e0::15\n", "fd3a:91c2:77e0::15", "yaml", "backup_endpoint"),
-    ("vpc.tf", 'cidr_block = "10.88.32.0/20"\n', "10.88.32.0/20", "hcl", "cidr_block"),
+    ("vpc.tf", 'cidr_block = "10.88.32.7/32"\n', "10.88.32.7/32", "hcl", "cidr_block"),
 ])
 def test_private_address_in_config_is_secret(rel, text, value, fmt, ident):
     kind = "cidr" if "/" in value else "ip"
