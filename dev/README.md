@@ -104,3 +104,13 @@ Fold D is the holdout: tools print only aggregated numbers for it, never values 
   `name%3Dvalue` pairs became candidates. Oracle on all 236 repos 97.56 -> 97.70, without Mellum2 92.95 -> 93.07.
   Left alone on purpose: short pronounceable values under disguised field names (more than 99 % of that shape is
   not a secret, and naming the disguise fields would fit the benchmark), dictionary words under password names.
+- **The large test-vector repo** (5 107 labelled secrets, a quarter of all recall weight; per repo it is one of
+  236, but recall and precision are pooled over all labels). What it taught, each checked on all four folds:
+  the name of an algorithm, key type or curve as a value is not a secret (`algorithm_name`, 0 labelled of about
+  5 800); an operand of an assembler statement and a table of 0x machine words are code (0 of about 15 600);
+  an `...info` field is the public context of a key derivation (0 of 264). Tried and dropped because the counts
+  said no or the pattern exists in this repo only: reading `hexkey` / `hexpass` as key names (11 secrets against
+  74 damaged lines on the holdout), the inner `word:<hex>` option syntax of its test files, author credit lines
+  in its changelog. Under the label oracle the repo now loses 40 of 7 300 weight and 112 of 6 288 decoys; what
+  is left depends on the model (about 300 values in tier H) and on the labels themselves (`Key = <hex>` is a
+  secret in most of its files and a decoy in a few).

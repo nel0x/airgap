@@ -254,7 +254,10 @@ def ident_semantics(orig: str) -> tuple[str, bool, tuple[str, ...]]:
         return "cred_weak", True, words
     if any("salt" in w or "nonce" in w for w in words):
         return "cred_weak", True, words           # run-together names: pwsalt, authnonce, noncesalt
-    if compact in CRYPTO_PUBLIC_FIELDS or last in ("iv", "aad", "plaintext", "ciphertext"):
+    if compact in CRYPTO_PUBLIC_FIELDS or last in ("iv", "aad", "plaintext", "ciphertext", "info") \
+            or (len(last) > 5 and last.endswith("info")):
+        # "info" is the public context string of a key derivation (and a description everywhere else);
+        # names that also carry a credential word were decided above
         return "crypto_public", False, words
     if any(w in HASH_WORDS for w in words):
         return "hash", False, words
