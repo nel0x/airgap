@@ -53,7 +53,7 @@ Then start a fresh Codex conversation. This route targets the OpenAI Responses A
 - SSE restoration handles aliases spanning multiple events and preserves JSON escaping in tool-call arguments. Opaque reasoning can be replayed if it first passed back through the same session. IDs referencing provider-side conversation state and encrypted context from other sessions are rejected.
 - Attachments, remote provider tools, background turns and unsupported endpoints are blocked. This service governs routed provider calls. Direct network calls made by local tools require separate egress controls. Detection coverage is limited to what the AirGap engine can recognize.
 - Clients configured for the proxy fail with an error if the gateway cannot safely build the outbound request. The proxy uses fixed upstream hosts and suppresses request paths and bodies in its logs.
-- JetBrains Air still uses the separate selected-file ACP adapter. Persistent workspace-wide ACP sessions and verification in Air remain open.
+- JetBrains Air does not use this proxy. It runs the workspace-wide ACP agent `integrations/air_acp.py`, which masks the whole workspace into a shadow copy per session (see [the integrations README](../README.md#jetbrains-air-acp-the-whole-workspace-behind-airgap)).
 
 ```bash
 python3 -B -m unittest integrations.proxy.test_proxy -v

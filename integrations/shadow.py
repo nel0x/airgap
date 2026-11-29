@@ -31,9 +31,10 @@ SKIP_DIRS = frozenset({
     ".pytest_cache", ".ruff_cache", ".tox", ".nox", ".gradle", ".idea", ".vscode", ".claude", ".codex",
     ".fleet", ".next", ".nuxt", "dist", "build", "target", ".terraform", ".DS_Store",
 })
+# Left out only directly below the workspace root: the challenge's benchmark data (hundreds of labelled
+# repos). Masking it would take longer than the sanitize budget, and the agent has no use for it.
+ROOT_SKIP_DIRS = frozenset({"bench"})
 MAX_FILE = 1_000_000
-MAX_FILES = 5_000
-MAX_TOTAL = 40_000_000
 # Raw values at least this long are also replaced wherever they appear in the shadow copy, even where
 # the detector did not flag them (another file, a later edit, the user's prompt).
 MIN_KNOWN = 4
@@ -75,12 +76,13 @@ def replacer(pairs: dict[str, str]):
 
 def scan(root: Path) -> tuple[dict[str, bytes], list[str]]:
     """Read every regular text file below root. Returns (files, skipped relative paths)."""
-    files, skipped, total = {}, [], 0
+    files, skipped = {}, []
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
         here = Path(dirpath)
         kept = []
         for name in sorted(dirnames):
-            if name in SKIP_DIRS or (here / name).is_symlink():
+            if (name in SKIP_DIRS or (here == root and name in ROOT_SKIP_DIRS)
+                    or (here / name).is_symlink()):
                 skipped.append((here / name).relative_to(root).as_posix() + "/")
             else:
                 kept.append(name)
@@ -100,15 +102,7 @@ def scan(root: Path) -> tuple[dict[str, bytes], list[str]]:
             if b"\0" in data[:8192]:
                 skipped.append(rel)
                 continue
-            total += len(data)
             files[rel] = data
-            if len(files) > MAX_FILES or total > MAX_TOTAL:
-                limit = (f"more than {MAX_FILES} text files" if len(files) > MAX_FILES
-                         else f"more than {MAX_TOTAL // 1_000_000} MB of text")
-                raise IntegrationError(
-                    f"The workspace {root} has {limit} (stopped at {rel}). "
-                    "Open the project folder itself, not a parent folder."
-                )
     return files, skipped
 
 
@@ -116,7 +110,7 @@ def safe_relative(rel: str) -> PurePosixPath:
     path = PurePosixPath(rel)
     if path.is_absolute() or not path.parts or ".." in path.parts or "\\" in rel:
         raise IntegrationError("The agent produced a path outside the workspace.")
-    if any(part in SKIP_DIRS for part in path.parts):
+    if any(part in SKIP_DIRS for part in path.parts) or path.parts[0] in ROOT_SKIP_DIRS:
         raise IntegrationError("The agent wrote into a directory AirGap does not copy back.")
     return path
 

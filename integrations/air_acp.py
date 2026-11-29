@@ -94,10 +94,14 @@ class Bridge:
 
     # Display: the user reads real values and real paths unless the demo asks for placeholders ----------
 
-    def display(self, session: Session, text: str) -> str:
+    def real_paths(self, session: Session, text: str) -> str:
         shadow = str(session.shadow.path)
         for prefix in (shadow, shadow.removeprefix("/private")):
             text = text.replace(prefix, str(session.cwd))
+        return text
+
+    def display(self, session: Session, text: str) -> str:
+        text = self.real_paths(session, text)
         return text if self.args.show_placeholders else session.shadow.restore_text(text)
 
     def real_location(self, session: Session, value) -> Path | None:
@@ -166,8 +170,10 @@ class Bridge:
             if self.args.show_request:
                 self.message(sid, f"**Masked prompt sent to the agent**\n\n```text\n{masked}\n```\n\n")
             agent_started = True
+            seen = []  # the reply exactly as the model wrote it, with placeholders
             for event in session.agent.turn(shadow.path, masked, cancel):
                 if event.kind == "text":
+                    seen.append(self.real_paths(session, event.text))
                     self.message(sid, self.display(session, event.text))
                 elif event.kind == "tool":
                     target = event.input.get("file_path") or event.input.get("path")
@@ -179,6 +185,7 @@ class Bridge:
                               locations=[{"path": str(location)}] if location else None)
                 elif event.kind == "tool_done":
                     self.tool(sid, f"{prefix}-{event.id}", status="failed" if event.error else "completed")
+            self.evidence(session, prefix, "".join(seen))
         except Cancelled:
             response = {"result": {"stopReason": "cancelled"}}
         except RpcError as exc:
@@ -194,6 +201,18 @@ class Bridge:
         with self.lock:
             self.active.pop(sid, None)
         self.send(id=request_id, **response)
+
+    def evidence(self, session: Session, prefix: str, seen: str) -> None:
+        """Show, collapsed, the reply as the model wrote it: proof that it only ever had placeholders."""
+        if self.args.show_placeholders or not seen:
+            return
+        used = sorted(s for s in session.shadow.mapping if s in seen)
+        if not used:
+            return
+        self.tool(session.id, f"{prefix}-seen", title=f"AirGap: restored {len(used)} placeholder(s) in the reply",
+                  kind="other", status="completed", content=[text_content(
+                      "The model only saw placeholders. Its reply, unchanged:\n\n" + seen
+                  )])
 
     def report(self, session: Session, prefix: str, changes) -> None:
         for number, change in enumerate(changes):

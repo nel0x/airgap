@@ -3,8 +3,8 @@
     python3 -B integrations/air_config.py --install
 
 writes the entries into ~/.jetbrains/acp.json (other agents stay, the old file is kept as a backup),
-creates the demo workspace demo/live from demo/fixture if it is missing, checks the Claude Code login and
-prints the next steps. Without --install the entries are only printed, to merge by hand.
+checks the Claude Code login and prints the next steps. The agent works on the project Air has open;
+--demo pins the demo workspace demo/live instead (created from demo/fixture if it is missing). Without --install the entries are only printed, to merge by hand.
 """
 
 from __future__ import annotations
@@ -64,7 +64,8 @@ def install(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
         agents.remove("claude")
         notes.append("Claude Code was not found, so only the offline rehearsal agent was registered. "
                      "Install Claude Code and run this command again.")
-    workspace = None if args.no_pin else (args.workspace or DEMO_WORKSPACE)
+    # Default: the project folder Air has open. --demo pins the demo workspace, --workspace any folder.
+    workspace = args.workspace or (DEMO_WORKSPACE if args.demo else None)
     if workspace is not None:
         workspace = workspace.expanduser()
         if not workspace.is_dir():
@@ -109,10 +110,13 @@ def install(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
               "it applies from the next Air chat, no reinstall needed.")
     for note in notes:
         print("Note: " + note)
+    try_it = ("Increase the retry limit from 2 to 3 in config.py and tell me the exact value of vendor_blob."
+              if workspace is not None and workspace.resolve() == DEMO_WORKSPACE.resolve()
+              else "any task on your project.")
     print("\nNext steps:\n"
           "  1. Quit Air completely (Cmd+Q) and start it again.\n"
-          "  2. Open a new chat and pick 'AirGap (Claude Code)' (not Air's own 'Claude Code').\n"
-          "  3. Ask: Increase the retry limit from 2 to 3 in config.py and tell me the exact value of vendor_blob.\n"
+          "  2. Open your project, start a new chat and pick 'AirGap (Claude Code)' (not Air's own 'Claude Code').\n"
+          f"  3. Ask: {try_it}\n"
           "     The first step in the chat must be 'AirGap: mask workspace'.")
 
 
@@ -125,20 +129,21 @@ def main() -> None:
     parser.add_argument("--show-request", action=argparse.BooleanOptionalAction, default=None,
                         help="Show the masked prompt in the chat (default: on with --install).")
     parser.add_argument("--show-placeholders", action=argparse.BooleanOptionalAction, default=None,
-                        help="Show replies with the placeholders the agent saw (default: on with --install).")
+                        help="Show replies with the placeholders the agent saw instead of real values (default: off).")
     parser.add_argument("--mellum", choices=("auto", "on", "off"), default="auto",
                         help="Mellum2 inside AirGap. auto (default): on whenever MELLUM_KEY is in the "
                              "environment or the repo's .env.")
     parser.add_argument("--gateway-mellum", dest="mellum", action="store_const", const="on", help=argparse.SUPPRESS)
     parser.add_argument("--workspace", type=Path,
-                        help="Folder the agent works on instead of the project Air has open "
-                             "(default with --install: demo/live).")
-    parser.add_argument("--no-pin", action="store_true",
-                        help="With --install: use the project folder Air has open instead of demo/live.")
+                        help="Folder the agent works on instead of the project Air has open.")
+    parser.add_argument("--demo", action="store_true",
+                        help="Pin the demo workspace demo/live (created from demo/fixture) instead of the open project.")
+    parser.add_argument("--no-pin", action="store_true", help=argparse.SUPPRESS)  # the default now; kept for old commands
     args = parser.parse_args()
-    for flag in ("show_request", "show_placeholders"):
-        if getattr(args, flag) is None:
-            setattr(args, flag, args.install)
+    if args.show_request is None:
+        args.show_request = args.install
+    if args.show_placeholders is None:
+        args.show_placeholders = False  # the user reads real values; the model's own wording is shown collapsed
     if args.install:
         install(args, parser)
         return

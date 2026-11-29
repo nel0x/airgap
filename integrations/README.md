@@ -10,17 +10,18 @@ python3 -B integrations/air_config.py --install
 ```
 
 That registers **AirGap (Claude Code)** and **AirGap (offline rehearsal)** in `~/.jetbrains/acp.json`
-(other agents stay; the previous file is kept as `acp.json.airgap-backup`), creates the git-ignored demo
-workspace `demo/live` from `demo/fixture`, checks the Claude Code login and prints the next steps:
+(other agents stay; the previous file is kept as `acp.json.airgap-backup`), checks the Claude Code login
+and prints the next steps. The agent works on **the project Air has open**:
 
 1. Quit Air completely (Cmd+Q) and start it again.
-2. Open a new chat and pick **AirGap (Claude Code)**. Air's own *Claude Code* agent is a different
-   one and works on your real files.
-3. Ask `Increase the retry limit from 2 to 3 in config.py and tell me the exact value of vendor_blob.`
-   The first step in the chat must be **AirGap: mask workspace**. Claude names a stand-in for
-   `vendor_blob`; `demo/live/config.py` keeps the real value and gets `retries = 3`.
+2. Open your project, start a new chat and pick **AirGap (Claude Code)**. Air's own *Claude Code* agent
+   is a different one and works on your real files.
+3. Ask for any task. The first step in the chat must be **AirGap: mask workspace**.
 
-Reset the demo with `cp demo/fixture/config.py demo/live/`. To let Mellum2 judge unclear values, add
+For a jury demo with fake secrets only, add `--demo`: it pins the git-ignored workspace `demo/live`
+(created from `demo/fixture`). Ask `Increase the retry limit from 2 to 3 in config.py and tell me the
+exact value of vendor_blob.`; `demo/live/config.py` keeps the real value and gets `retries = 3`. Reset it
+with `cp demo/fixture/config.py demo/live/`. To let Mellum2 judge unclear values, add
 `MELLUM_KEY=...` to the repo's `.env`; it applies from the next chat. Run `--install` again after moving
 the repo or switching Python, since the entries hold absolute paths.
 
@@ -71,20 +72,21 @@ selector → *Add ACP Agent*). For a rehearsal without network, pick **AirGap (o
 
 Options (for `air_config.py`; the same flags exist on `air_acp.py`):
 
-- `--workspace DIR` pins the folder the agent works on, whatever project Air has open. `--install` pins
-  `demo/live` unless you pass `--workspace` or `--no-pin` (then Air's open project is used).
+- By default the agent works on the project Air has open. `--workspace DIR` pins another folder,
+  `--demo` pins `demo/live`.
 - `--show-request` / `--no-show-request` shows the masked prompt in the chat (on with `--install`).
-- `--show-placeholders` / `--no-show-placeholders` shows the agent's replies with the surrogates it actually
-  saw (on with `--install`). Without it, AirGap maps them back so you read real values; files are always
-  written with real values.
+- By default AirGap maps the agent's replies back, so you read real values; files are always written with
+  real values. A collapsed step *AirGap: restored N placeholder(s) in the reply* then holds the reply exactly
+  as the model wrote it, as proof that it only had placeholders. `--show-placeholders` shows the replies with
+  the surrogates instead (off by default).
 - `--mellum auto|on|off` controls Mellum2 inside AirGap. `auto` (default) turns it on whenever `MELLUM_KEY`
   is in Air's environment or in the repo's git-ignored `.env`, from the next chat on, without reinstalling.
   The key goes only into the gateway's process; Claude Code never receives it or any other `MELLUM_*`
   variable. Claude Code uses its own login.
 
 Limits: Codex is not offered in this mode, because its file access goes through a shell that can read
-outside the shadow folder. The agent cannot run commands or tests. A workspace may hold up to 5000 text
-files and 40 MB. Values the detector does not recognise stay visible in the copy; values it recognised once
+outside the shadow folder. The agent cannot run commands or tests. Text files over 1 MB are left out of
+the copy. Values the detector does not recognise stay visible in the copy; values it recognised once
 are replaced everywhere, including in later edits and prompts.
 
 ```bash

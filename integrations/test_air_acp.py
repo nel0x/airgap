@@ -196,6 +196,10 @@ class AcpTest(unittest.TestCase):
             self.assertNotIn("Moos!", masked_prompt)
             self.assertIn('a = "Fjord7"', shown)           # reply restored for the user
             self.assertIn(str(self.root), shown)            # shadow path shown as the real path
+            proof = next(u for u in updates if "placeholder(s) in the reply" in u.get("title", ""))
+            model_saw = proof["content"][0]["content"]["text"]
+            self.assertIn('The file starts with `a = "', model_saw)
+            self.assertNotIn("Fjord7", model_saw)           # the model's own reply had only placeholders
 
             (self.root / "config.py").write_text((self.root / "config.py").read_text() + "timeout = 2\n")
             reply, updates = acp.call("session/prompt", sessionId=sid, prompt=[{"type": "text", "text": "Again"}])
@@ -356,7 +360,7 @@ class InstallTest(unittest.TestCase):
         self.assertEqual(written["agent_servers"]["Other"], {"command": "x"})
         args = written["agent_servers"]["AirGap (offline rehearsal)"]["args"]
         self.assertIn("--show-request", args)
-        self.assertIn("--show-placeholders", args)
+        self.assertNotIn("--show-placeholders", args)   # default: the user reads real values
         self.assertEqual(args[args.index("--workspace") + 1], str(self.workspace.resolve()))
         self.assertNotIn("--mellum", args)   # auto: follows the key at run time
         self.assertTrue((self.config.parent / "acp.json.airgap-backup").is_file())
@@ -364,10 +368,22 @@ class InstallTest(unittest.TestCase):
         self.assertIn("Mellum2 inside AirGap: off for now", result.stdout)
 
         again = self.run_config("--install", "--config", str(self.config), "--agent", "mock",
-                                "--workspace", str(self.workspace), "--no-show-placeholders")
+                                "--workspace", str(self.workspace), "--show-placeholders")
         self.assertEqual(again.returncode, 0, again.stderr)
         args = json.loads(self.config.read_text())["agent_servers"]["AirGap (offline rehearsal)"]["args"]
-        self.assertNotIn("--show-placeholders", args)
+        self.assertIn("--show-placeholders", args)
+
+    def test_install_uses_the_open_project_unless_demo_is_asked_for(self) -> None:
+        result = self.run_config("--install", "--config", str(self.config), "--agent", "mock")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        args = json.loads(self.config.read_text())["agent_servers"]["AirGap (offline rehearsal)"]["args"]
+        self.assertNotIn("--workspace", args)   # the project folder Air has open
+        self.assertIn("the project folder Air has open", result.stdout)
+
+        result = self.run_config("--install", "--config", str(self.config), "--agent", "mock", "--demo")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        args = json.loads(self.config.read_text())["agent_servers"]["AirGap (offline rehearsal)"]["args"]
+        self.assertEqual(Path(args[args.index("--workspace") + 1]).parts[-2:], ("demo", "live"))
 
     def test_install_refuses_a_broken_config_and_a_missing_folder(self) -> None:
         self.config.parent.mkdir()
