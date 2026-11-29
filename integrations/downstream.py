@@ -29,8 +29,10 @@ TOOL_KINDS = {"Read": "read", "Edit": "edit", "Write": "edit", "Glob": "search",
 SYSTEM = (
     "You work in a masked copy of the user's project. AirGap replaced credentials, hosts and personal "
     "data with realistic placeholder values of the same shape. Keep those values unchanged unless the "
-    "task is about them; AirGap maps them back to the real values when your edits are applied. You "
-    "cannot run commands. Edit files directly and finish with a short summary of what you changed."
+    "task is about them; AirGap maps them back to the real values when your edits are applied. When "
+    "you quote such a value, always write it in full, character for character: never shorten, redact or "
+    "elide it (no '...'), because AirGap can only map back complete values. You cannot run commands. "
+    "Edit files directly and finish with a short summary of what you changed."
 )
 
 

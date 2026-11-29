@@ -2,34 +2,16 @@
 
 ## Quick start: AirGap in JetBrains Air
 
-Needs [JetBrains Air](https://air.dev), Python 3.12+ and [Claude Code](https://claude.com/claude-code)
-(2.1.248+, logged in with `claude auth login`). Nothing to `pip install`. From the repo root:
+Needs [JetBrains Air](https://air.dev), Python 3.12+ and [Claude Code](https://claude.com/claude-code) (`claude auth login`).
 
 ```bash
-python3 -B integrations/air_config.py --install
+cp .env.example .env                              # optional: MELLUM_KEY=... lets Mellum2 judge
+python3 -B integrations/air_config.py --install   # registers "AirGap (Claude Code)" in ~/.jetbrains/acp.json
 ```
 
-That registers **AirGap (Claude Code)** and **AirGap (offline rehearsal)** in `~/.jetbrains/acp.json`
-(other agents stay; the previous file is kept as `acp.json.airgap-backup`), checks the Claude Code login
-and prints the next steps. The agent works on **the project Air has open**:
-
-1. Quit Air completely (Cmd+Q) and start it again.
-2. Open your project, start a new chat and pick **AirGap (Claude Code)**. Air's own *Claude Code* agent
-   is a different one and works on your real files.
-3. Ask for any task. The first step in the chat must be **AirGap: mask workspace**.
-
-For a jury demo with fake secrets only, add `--demo`: it pins the git-ignored workspace `demo/live`
-(created from `demo/fixture`). Ask `Increase the retry limit from 2 to 3 in config.py and tell me the
-exact value of vendor_blob.`; `demo/live/config.py` keeps the real value and gets `retries = 3`. Reset it
-with `cp demo/fixture/config.py demo/live/`. To let Mellum2 judge unclear values, add
-`MELLUM_KEY=...` to the repo's `.env`; it applies from the next chat. Run `--install` again after moving
-the repo or switching Python, since the entries hold absolute paths.
-
-To check what the model received, count the real values in the newest AirGap transcript (all must be 0):
-
-```bash
-d=$(/bin/ls -dt ~/.claude/projects/*airgap-shadow* | head -1); for v in Fjord7 'Moos!' g7N2kT5qP9sL4mX8; do printf '%-18s %s\n' "$v" "$(cat "$d"/*.jsonl | grep -c -F "$v")"; done
-```
+Restart Air (Cmd+Q), open your project, start a chat with **AirGap (Claude Code)**, not Air's own Claude Code.
+The first step must be *AirGap: mask workspace*; the agent sees placeholders, you and your files keep real values.
+Run `--install` again after moving the repo. `--demo` uses the fake-secret workspace `demo/live` instead.
 
 ## Overview
 

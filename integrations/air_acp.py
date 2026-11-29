@@ -204,12 +204,12 @@ class Bridge:
 
     def evidence(self, session: Session, prefix: str, seen: str) -> None:
         """Show, collapsed, the reply as the model wrote it: proof that it only ever had placeholders."""
-        if self.args.show_placeholders or not seen:
+        if self.args.show_placeholders or not seen.strip():
             return
         used = sorted(s for s in session.shadow.mapping if s in seen)
-        if not used:
-            return
-        self.tool(session.id, f"{prefix}-seen", title=f"AirGap: restored {len(used)} placeholder(s) in the reply",
+        title = (f"AirGap: restored {len(used)} placeholder(s) in the reply" if used
+                 else "AirGap: reply as the model wrote it (no complete placeholder to restore)")
+        self.tool(session.id, f"{prefix}-seen", title=title,
                   kind="other", status="completed", content=[text_content(
                       "The model only saw placeholders. Its reply, unchanged:\n\n" + seen
                   )])
