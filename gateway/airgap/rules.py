@@ -25,7 +25,7 @@ HOMOGENEOUS_MIN = 20
 
 DOMAIN_KINDS = ("ip", "cidr", "host", "email", "phone", "iban", "address", "person")
 # SAFE rules that beat every SECRET rule (spec 8.1 / 8.9: placeholder and public example win)
-STRONG_SAFE = frozenset({"placeholder", "placeholder_default", "key_reference", "example", "low_complexity", "password_hash", "encrypted",
+STRONG_SAFE = frozenset({"placeholder", "placeholder_default", "key_reference", "algorithm_name", "example", "low_complexity", "password_hash", "encrypted",
                          "public_key", "public_token", "harmless_decoded"})
 # SECRET rules that beat the remaining ("soft") SAFE rules
 STRUCTURAL_SECRET = frozenset({"token_format", "private_key", "url_password", "basic_auth", "bearer",
@@ -657,6 +657,21 @@ def _key_reference(ident: str, v: str, f: dict) -> bool:
         0 < len(x) < ASYM_KEY_MIN and _label_form(x + "-0") for x in (a, b))
 
 
+# The name of an algorithm, key type or curve with its sizes and mode, and nothing else: it says what kind of
+# key is meant. 0 labelled of about 5 800 such values on all four folds, 180 of them decoys the rules masked or
+# asked about because they stand under "key" or "cipher".
+RE_ALGORITHM_VALUE = re.compile(
+    r"(?i)(?:rsa|dsa|ecdsa|eddsa|ed25519|ed448|x25519|x448|ecdh|aes|3des|sm[234]|sha|md5|hmac|cmac|chacha20"
+    r"|poly1305|blowfish|camellia|rc4|secp|brainpool)[-_]?\d{0,5}[a-z]?\d?"
+    r"(?:[-_](?:\d{1,5}|cbc|gcm|ecb|ctr|cfb|ofb|ccm|xts|sha\d*|pss|oaep|pkcs\d*|[a-z]\d{1,4}))*\Z")
+RE_HEX_WORD_TABLE = re.compile(r"0x[0-9a-fA-F]{8,16}(?:\s*,\s*0x[0-9a-fA-F]{8,16})+,?\Z")
+# "<label:> mnemonic<TAB>operands" or a dot directive: one statement of assembler source (perlasm heredocs,
+# inline assembly in literals). 0 labelled of about 15 600 candidates on such lines on all four folds.
+RE_ASM_STATEMENT = re.compile(
+    r"\s*(?:[.\w$]+:\s*)?(?:\.(?:long|quad|byte|word|size|type|globl|global|align|rva|section|ascii|asciz)\s+\S"
+    r"|[a-z][a-z0-9]{1,15}\t+[^\t]*(?:%[a-z]{2,5}\d*\b|\$[A-Za-z_0-9]|\.L\w|\b0x[0-9a-fA-F]))")
+
+
 def _hard_safe(c: Candidate, f: dict, fi: FileInfo | None) -> str:
     v = c.value
     n = len(v)
@@ -737,6 +752,12 @@ def _hard_safe(c: Candidate, f: dict, fi: FileInfo | None) -> str:
         return "low_complexity"             # hexsalt:000102..., hex:0b0b0b..., k3.local.AAAAAAAA...
     if f.get("alpha") == "hex" and n == 24 and sem not in ("cred_strong", "cred_weak", "cred_hint"):
         return "structure"                # 12-byte object ids
+    if sem != "cred_strong" and RE_ALGORITHM_VALUE.match(v):
+        return "algorithm_name"           # Key = RSA-2048, cipher: aes-256-gcm, curve = secp256k1: what KIND of key
+    if RE_HEX_WORD_TABLE.match(v.strip()):
+        return "structure"                # 0x428a2f98,0x71374491,...: a table of machine words, not text
+    if c.kind == "generic" and RE_ASM_STATEMENT.match(c.line_text or ""):
+        return "code_text"                # an operand of an assembler statement inside a literal or heredoc
     if shape in ("version", "date"):
         return "structure"
     if shape == "number" and sem not in ("cred_strong",):
