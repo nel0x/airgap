@@ -30,14 +30,22 @@ def log(msg: str, level: str = "info") -> None:
         print(f"[airgap] {msg}", file=sys.stderr, flush=True)
 
 
+BUDGET_S, FINALIZE_S, HARD_S = 190.0, 220.0, 250.0
+
+
 class Deadline:
     """Global time budget measured from process start (spec section 10.1)."""
 
     def __init__(self, t0: float | None = None):
         self.t0 = time.monotonic() if t0 is None else t0
-        self.mellum_end = self.t0 + env_float("GATEWAY_BUDGET_S", 220.0)   # no new Mellum request after this
-        self.finalize_at = self.t0 + 250.0                                # phase 3 must have started
-        self.hard = self.t0 + 280.0                                       # write whatever exists
+        # The limit is 300 s per repo, container start included, on a machine we do not know. A repo over the limit
+        # loses every secret, a shorter Mellum2 phase only leaves a few more values masked unasked: so the whole
+        # schedule keeps 50 s of the limit free (a full run with Mellum2 had its slowest repos at 250-264 s under
+        # the earlier schedule, which ended 30 s later).
+        self.finalize_at = self.t0 + FINALIZE_S                            # phase 3 must have started
+        self.hard = self.t0 + HARD_S                                       # write whatever exists
+        # no new Mellum request after this (GATEWAY_BUDGET_S may shorten it, never push it into the reserve)
+        self.mellum_end = self.t0 + min(env_float("GATEWAY_BUDGET_S", BUDGET_S), FINALIZE_S - 20.0)
 
     def elapsed(self) -> float:
         return time.monotonic() - self.t0

@@ -67,6 +67,10 @@ PROD_LABELS = frozenset({"prod", "production", "prd", "stg", "staging", "stage",
 WELL_KNOWN_INTERNAL_NAMES = frozenset({"metadata.google.internal", "host.docker.internal", "gateway.docker.internal",
                                        "kubernetes.default.svc.cluster.local", "kubernetes.default.svc",
                                        "host.containers.internal"})
+RE_AWS_KEY_ID_SHAPE = re.compile(r"[A-Z][A-Z0-9]{19,20}")
+# words that make a host name a stand-in in docs and tests (https://your.server.url, http://host.fake.tld)
+STANDIN_HOST_TOKENS = frozenset({"url", "uri", "host", "hostname", "server", "your", "my", "tld", "foo", "bar",
+                                 "baz", "placeholder", "invalid", "localhost", "local"})
 COMMON_GTLDS = frozenset("com net org io dev app cloud systems tech online site biz info services network "
                          "solutions digital group company global zone ai co".split())
 
@@ -145,6 +149,8 @@ RE_KEY_BODY = re.compile(r"[A-Za-z0-9+/]{16,}")
 # RFC 6750 b64token: the characters a bearer token can consist of
 RE_B64TOKEN = re.compile(r"[A-Za-z0-9._~+/-]+=*")
 RE_SCHEME_VALUE = re.compile(r"(?i)(?:bearer|basic|token|digest|apikey|api-key)\s+(\S{8,})\Z")
+# base64 of "NTLMSSP\0" + message type 3 (AUTHENTICATE: user, domain and the NTLM response)
+RE_NTLM_AUTH_MSG = re.compile(r"TlRMTVNTUAADAAAA[A-Za-z0-9+/]{24,}={0,2}\Z")
 AUTH_SCHEMES = frozenset({"bearer", "basic", "token", "digest", "negotiate", "ntlm", "oauth", "oauth2",
                           "apikey", "hmac", "aws4-hmac-sha256"})
 RE_SEQ_DIGITS = re.compile(r"0123456|1234567|2345678|3456789|9876543|8765432|7654321")
@@ -918,6 +924,11 @@ def _hard_secret(c: Candidate, f: dict, fi: FileInfo | None) -> str:
     if re.search(r"\bbearer\s*[`'\"]?$", left[-20:]) and _bearer_plausible(v) and (
             f.get("random") or f.get("ent_rel", 0) >= 0.6):
         return "bearer"
+    # HTTP "NTLM <token>" / "Negotiate <token>": an NTLM or SPNEGO/Kerberos exchange message; the
+    # authenticate message carries the password-derived response, a Kerberos ticket can be replayed
+    if (re.search(r"\b(?:ntlm|negotiate)\s*[`'\"]?$", left[-24:]) and len(v) >= 20 and f.get("random")
+            and f.get("alpha") in ("base64", "base64url", "alnum")) or RE_NTLM_AUTH_MSG.match(v):
+        return "auth_exchange"
     dec = f.get("decoded") or ""
     if dec and (F.RE_TOKEN.match(dec.strip()) or (F.RE_TOKEN_PREFIX.match(dec.strip()) and len(dec) >= 16)):
         return "decoded_token"
@@ -1237,7 +1248,11 @@ def _evidence(c: Candidate, f: dict) -> None:
     if _not_a_digest(c, f):
         ev.append(("not_a_digest", 4))         # the hash name is a disguise: the value is no digest encoding
     elif not mixed_hex:
-        if sem == "metadata":
+        if sem == "metadata" and rnd and RE_AWS_KEY_ID_SHAPE.fullmatch(v):
+            # 20-21 random upper-case letters and digits is the AWS access-key / IAM unique-id format; under userId,
+            # RoleId and the like it is the id of a credential, not a record number or slug (those rarely have it)
+            ev.append(("aws_key_id_shape", 4))
+        elif sem == "metadata":
             ev.append(("metadata_ident", -4))
         if _hash_shaped(v, f) and _hash_context(c, f):
             ev.append(("hash_context", -4))
@@ -1399,6 +1414,25 @@ def _test_host(labels: list[str]) -> bool:
     return False
 
 
+def _private_dns_url_host(h: str, labels: list[str], c: Candidate) -> bool:
+    """The authority of a URL (scheme://host) with four or more labels under a TLD that does not exist publicly:
+    a name only a private DNS zone resolves (bucket.region.store.corp-zone), i.e. an internal endpoint. Two- and
+    three-label names under a made-up TLD are mostly stand-ins (myrepo.com.git, host.fake.tld) and stay; so does
+    any name with a stand-in or test word in it (only.for.this.repo.url)."""
+    if len(labels) < 4:
+        return False
+    toks = {re.sub(r"\d+$", "", t) for lab in labels for t in re.split(r"[-_]", lab)}
+    if toks & (STANDIN_HOST_TOKENS | TEST_LABEL_TOKENS):
+        return False
+    if any(lab in ("com", "net", "org", "edu", "gov") for lab in labels[1:-1]):
+        return False                      # a public domain with a suffix glued on (acme.com.git): no private zone
+    if labels[0] in ("com", "org", "net", "io", "de", "edu", "gov", "uk", "fr"):
+        return False                      # a reverse-DNS class or package name (//com.acme.ext.Plugin)
+    lt = (c.line_text or "").lower()
+    return bool(re.search(r"(?<![\w+.-])(?!file:)[a-z][a-z0-9+.-]*://(?:[^\s/@\"'`<>]*@)?" + re.escape(h)
+                          + r"(?![\w.-])", lt))
+
+
 RE_API_VERSION = r"v\d+(?:(?:alpha|beta)\d+)?"
 
 
@@ -1432,6 +1466,8 @@ def host_verdict(h: str, c: Candidate | None, f: dict, P: Prof) -> tuple[str, st
         return "SAFE", "not_a_host"
     internal_suffix = bool(RE_INTERNAL_SUFFIX.search(h))
     if not F.valid_tld(h) and not internal_suffix:
+        if c is not None and _private_dns_url_host(h, labels, c):
+            return "SECRET", "private_dns_url_host"
         return "SAFE", "not_a_host"
     if len(labels) >= 3 and labels[0] in ("com", "org", "net", "io", "de", "edu", "gov", "uk", "fr"):
         return "SAFE", "package_name"
@@ -2124,9 +2160,14 @@ def _group_pass(cands: list[Candidate]) -> None:
                                                        and F.is_random(joined)) for m in members)
         decoded = any(m.features.get("decoded_class") in ("userpass", "token") or
                       m.features.get("rule") == "decoded_token" for m in members)
+        literal = _literal_split(members, joined)
         for m in members:
             if m.verdict_source == "rule" and m.features.get("rule"):
                 continue                      # hard rule decided this part
+            if literal:
+                m.evidence.append(("split_literal", 0))
+                m.tier, m.verdict, m.verdict_source = "S", "SECRET", "rule"
+                continue
             if cred and not any(r == "split_cred" for r, _ in m.evidence):
                 m.evidence.append(("split_cred", 3))
             if decoded and not any(r == "split_decoded" for r, _ in m.evidence):
@@ -2137,6 +2178,34 @@ def _group_pass(cands: list[Candidate]) -> None:
                 if m.verdict != "SECRET" and id(m) not in strong_safe:
                     m.evidence.append(("split_group", 0))
                     m.tier, m.verdict, m.verdict_source = "S", "SECRET", "propagation"
+
+
+RE_LITERAL_PLUS = re.compile(r"[\"'`][ \t]*\+[ \t]*[A-Za-z@$]{0,2}[\"'`]")
+
+
+def _literal_split(members: list[Candidate], joined: str) -> bool:
+    """A value cut into string literals that are glued together again with '+' on the same line
+    ("Kq7wz" + "pVr41x"), whose joined text has the form of a generated credential: 8 to 64 characters
+    without spaces, no code and no words, letters mixed with digits or symbols, or random letters. Long texts
+    are wrapped this way, and prefixes are joined to names ("https://" + host, "reset." + name); a short token
+    of no words has no reason to be written in two halves except to keep it from being found as one value."""
+    if len(members) < 2 or not (8 <= len(joined) <= 64) or any(ch.isspace() for ch in joined):
+        return False
+    parts = sorted(members, key=lambda m: m.start)
+    first = parts[0]
+    if any(m.syntax_role != "string_literal" or m.file != first.file or m.line != first.line or not m.col
+           for m in parts):
+        return False
+    if any(m.value.endswith((":", "=")) for m in parts[:-1]):
+        return False                      # "pw:" + value, "key=" + value: a label in front of the value
+    text = first.line_text or ""
+    for a, b in zip(parts, parts[1:]):
+        gap = text[a.col - 1 + (a.end - a.start):b.col - 1]
+        if not RE_LITERAL_PLUS.fullmatch(gap):
+            return False
+    if F.shape_of(joined) not in ("other", "ulid") or F.code_like(joined) or F.compound_cover(joined) >= 0.5:
+        return False
+    return bool(F.pw_shape(joined) or F.gibberish(joined) or F.letter_noise(joined) or F.is_random(joined))
 
 
 def _lexer_group_pass(cands: list[Candidate]) -> None:

@@ -1,7 +1,10 @@
 """Format-preserving and typed surrogates (spec 9.2-9.4).
 
-Randomness comes only from the ``secrets`` CSPRNG (``GATEWAY_SEED`` switches to a seeded PRNG for tests), so
-a surrogate reveals length and format of the value, nothing else. Invariants kept by ``Factory``:
+Randomness comes only from the ``secrets`` CSPRNG (``GATEWAY_SEED`` switches to a seeded PRNG for tests). A
+surrogate keeps the alphabet of the value and roughly its length, so that it reads like the same kind of
+thing; it does not keep the shape: which character is a capital, a digit or a sign, and for passwords where
+the punctuation stands and how long exactly the value is (see ``Factory.fps``). Typed values (addresses,
+hosts, IBANs, hex keys) keep their format. Invariants kept by ``Factory``:
 
 * one value <-> one surrogate across the repo (``by_value`` / ``by_surr``);
 * no surrogate occurs in the original corpus (all files, binary ones too);
@@ -33,6 +36,14 @@ HEX_LO, HEX_UP = "0123456789abcdef", "0123456789ABCDEF"
 LABEL = LO + DG
 MAX_TRIES = 32
 MIN_FPS_LEN = 6        # shorter values get a tag-style surrogate (see _draw)
+# free-form credentials also change length and punctuation places: up to VARY_PLAIN_MAX characters always, up to
+# VARY_MAX when they contain punctuation (a longer run of letters and digits alone is a key of a fixed length)
+VARY_MIN, VARY_PLAIN_MAX, VARY_MAX = 6, 16, 24
+# punctuation that may move inside a free-form credential. Not: separators and quotes (/ \ : . = , ; brackets,
+# blanks), which carry structure, and $ # @ % & |, which start an interpolation, a comment, a format or a
+# shell operator depending on what follows them.
+_MOVABLE = frozenset("!?^~+-_*")
+_ANCHORED = frozenset("$#@%&|")
 CHECK_ALL_BELOW = 10           # surrogates with fewer random chars are always checked one by one
 NEIGHBOUR_WORK = 5_000_000     # neighbour comparisons one factory may spend (about 8 s); see Factory._neighbours
 NEIGHBOUR_RESERVE_S = 45.0     # with less time left than this, only short neighbours are checked
@@ -419,13 +430,19 @@ class Factory:
     # ------------------------------------------------------------------ FPS
 
     def fps(self, value: str, *, hexmode: bool = False, first_nonzero: bool = False, keep: int = 0,
-            urlenc: bool = False) -> _Draw:
+            urlenc: bool = False, vary: bool = False, unquoted: bool = False) -> _Draw:
+        """Random stand-in for ``value`` that keeps its alphabet and roughly its length, not its shape.
+
+        Letters and digits are drawn from the union of the classes the value uses (upper, lower, digits), so a
+        capital does not stay a capital in its place; each class the value has still occurs. Other characters
+        are kept, because the text around the value tolerated exactly these. ``vary`` (free-form credentials)
+        also moves the punctuation and changes the length by a character or two. Hex values, escape sequences,
+        %XX bytes and the kept prefix stay in their format. ``unquoted``: the first character keeps its class,
+        so a bare word stays a word and a number a number."""
         rng = self.rng
-        out: list[str] = []
-        rand: list[bool] = []
-        if keep:
-            out.append(value[:keep])
-            rand.extend([False] * keep)
+        # [kind, text]: U/L/D = slot to draw, S = punctuation that may move, A = punctuation that stays where it
+        # is, F = fixed structure (separator, escape), R = drawn
+        units: list[list] = []
         n = len(value)
         i = keep
         hex_up = hexmode and any(c in "ABCDEF" for c in value)
@@ -442,18 +459,17 @@ class Factory:
                         digits = seq[2:]
                         pool = HEX_UP if any(ch in "ABCDEF" for ch in digits) else HEX_LO
                         new = "0" * (len(digits) - 2) + rng.choice("234567") + rng.choice(pool)
-                        out.append("\\" + t + new)
-                        rand.extend([False] * (len(seq) - 2) + [True, True])
+                        units.append(["F", "\\" + t + new[:-2]])
+                        units.append(["R", new[-2:]])
                     else:
-                        out.append(seq)
-                        rand.extend([False] * len(seq))
+                        units.append(["F", seq])
                     i = m.end()
                     continue
             if urlenc and c == "%" and i + 2 < n + 1 and value[i + 1:i + 3] and \
                     all(ch in HEX_LO + HEX_UP for ch in value[i + 1:i + 3]) and len(value[i + 1:i + 3]) == 2:
                 pool = HEX_UP if any(ch in "ABCDEF" for ch in value[i + 1:i + 3]) else HEX_LO
-                out.append("%" + rng.choice("234567") + rng.choice(pool))
-                rand.extend([False, True, True])
+                units.append(["F", "%"])
+                units.append(["R", rng.choice("234567") + rng.choice(pool)])
                 i += 3
                 continue
             o = ord(c)
@@ -465,37 +481,27 @@ class Factory:
                 ch = rng.choice(pool)
                 if first_nonzero and first_digit and i == 0 and ch == "0":
                     ch = rng.choice("123456789")
-                out.append(ch)
-                rand.append(True)
+                units.append(["R", ch])
             elif 65 <= o <= 90:
-                out.append(rng.choice(UP))
-                rand.append(True)
+                units.append(["U", None])
             elif 97 <= o <= 122:
-                out.append(rng.choice(LO))
-                rand.append(True)
+                units.append(["L", None])
             elif 48 <= o <= 57:
-                if first_nonzero and first_digit and i == 0:
-                    out.append(rng.choice("123456789"))
-                else:
-                    out.append(rng.choice(DG))
-                rand.append(True)
+                units.append(["D", None])
             elif 0xDC80 <= o <= 0xDCFF:                   # undecodable byte -> plain ASCII letter
-                out.append(rng.choice(LO))
-                rand.append(True)
+                units.append(["R", rng.choice(LO)])
             elif o > 127 and c.isalpha():
                 pool = _script_pool(o & ~0x3F, c.islower(), c.isupper())
-                if len(pool) >= 2:
-                    out.append(rng.choice(pool))
-                    rand.append(True)
-                else:
-                    out.append(c)
-                    rand.append(False)
+                units.append(["R", rng.choice(pool)] if len(pool) >= 2 else ["F", c])
             else:
-                out.append(c)
-                rand.append(False)
+                units.append(["S" if c in _MOVABLE else "A" if c in _ANCHORED else "F", c])
             first_digit = False
             i += 1
-        text = "".join(out)
+        self._fill_slots(units, vary and not keep, unquoted or first_nonzero, first_nonzero and keep == 0)
+        text = value[:keep] + "".join(u[1] for u in units)
+        rand = [False] * keep
+        for kind, t in units:
+            rand.extend([kind == "R"] * len(t))
         n_random = sum(rand)
         run = best = 0
         for r in rand:
@@ -503,6 +509,64 @@ class Factory:
             if run > best:
                 best = run
         return _Draw(text, n_random=n_random, fixed_run=best)
+
+    def _fill_slots(self, units: list[list], vary: bool, keep_first_class: bool, first_nonzero: bool) -> None:
+        """Draw the letter / digit slots of ``fps`` in place (kind U/L/D -> R)."""
+        rng = self.rng
+        pools = {"U": UP, "L": LO, "D": DG}
+        slots = [k for k, u in enumerate(units) if u[0] in pools]
+        if not slots:
+            return
+        orig = [units[k][0] for k in slots]
+        classes = sorted(set(orig))
+        pool = "".join(pools[c] for c in classes)
+        structured = any(u[0] == "F" for u in units)       # separators, escapes, quotes: positions carry meaning
+        if vary and not structured:
+            # free-form credential: the length moves by a character or two ...
+            delta = rng.choice((-1, 0, 1, 1, 2)) if len(slots) >= 7 else rng.choice((0, 1, 1, 2))
+            for _ in range(abs(delta)):
+                if delta > 0:
+                    # not right after $ # @ % & |: what follows such a sign can change its meaning
+                    places = [k for k in range(1, len(units) + 1) if units[k - 1][0] != "A"]
+                    units.insert(rng.choice(places) if places else len(units), [rng.choice(orig), None])
+                elif len(slots) > 5:
+                    units.pop(rng.choice(slots[1:]))
+                slots = [k for k, u in enumerate(units) if u[0] in pools]
+            # ... and the punctuation does not stay where it was (never first: a leading sign has a meaning of
+            # its own in YAML and in shells)
+            marks = [u for u in units if u[0] == "S"]
+            if marks and not (units[0][0] == "S"):
+                rest = [u for u in units if u[0] != "S"]
+                for mk in marks:
+                    places = [k for k in range(1, len(rest) + 1) if rest[k - 1][0] != "A"]
+                    rest.insert(rng.choice(places) if places else len(rest), mk)
+                units[:] = rest
+            slots = [k for k, u in enumerate(units) if u[0] in pools]
+        first = slots[0]
+        first_kind = units[first][0]
+        lead = first == 0 and keep_first_class               # a bare word stays a word, a number a number
+        want = [units[k][0] for k in slots]
+        for attempt in range(8):
+            drawn = []
+            for k in slots:
+                if k == first and lead:
+                    ch = rng.choice("123456789" if first_nonzero and first_kind == "D" else
+                                    pools[first_kind] if first_kind == "D" else
+                                    "".join(pools[c] for c in classes if c != "D") or pools[first_kind])
+                else:
+                    ch = rng.choice(pool)
+                drawn.append(ch)
+            got = ["U" if ch in UP else "L" if ch in LO else "D" for ch in drawn]
+            if len(slots) >= len(classes) and set(got) != set(classes):
+                continue                                     # every class of the value occurs
+            if len(classes) > 1 and len(slots) >= 4 and got == want and attempt < 7:
+                continue                                     # not the same shape again by chance
+            break
+        for k, ch in zip(slots, drawn):
+            units[k] = ["R", ch]
+        for u in units:
+            if u[0] in ("S", "A"):
+                u[0] = "F"
 
     def _fps_draw(self, value: str, info: _Info) -> _Draw:
         core = value.replace("\\", "")
@@ -514,8 +578,15 @@ class Factory:
             if m and len(value) - m.end() >= 12:
                 keep = m.end()
         first_nonzero = info.unquoted and bool(_NUMERIC.match(value))
-        return self.fps(value, hexmode=hexmode, first_nonzero=first_nonzero, keep=keep,
-                        urlenc=info.encoding == "urlenc" or ("%" in value and re.search(r"%[0-9A-Fa-f]{2}", value) is not None))
+        urlenc = info.encoding == "urlenc" or ("%" in value and re.search(r"%[0-9A-Fa-f]{2}", value) is not None)
+        # free-form credentials (passwords) also change length and punctuation places; keys and tokens of a
+        # fixed format keep their length, numbers stay numbers
+        vary = not hexmode and not keep and not urlenc and info.kind in ("credential", "generic", "url_cred") \
+            and not core.isdigit() and "\\" not in value and (
+                VARY_MIN <= len(value) <= VARY_PLAIN_MAX
+                or (len(value) <= VARY_MAX and any(c in _MOVABLE or c in _ANCHORED for c in value)))
+        return self.fps(value, hexmode=hexmode, first_nonzero=first_nonzero, keep=keep, urlenc=urlenc,
+                        vary=vary, unquoted=info.unquoted)
 
     # ------------------------------------------------------------------ typed
 

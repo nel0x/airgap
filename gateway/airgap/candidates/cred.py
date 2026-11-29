@@ -208,12 +208,22 @@ _KEY_VALUE_ATTR = re.compile(r"""(?i)\bkey[ \t]*=[ \t]*"(?P<k>[^"\r\n]{1,80})"[ 
                              r""""(?P<v>[^"\r\n]{4,})\"""")
 _PREFIX_CHARS = frozenset("rbufRBUF@$")
 _AUTH_SCHEMES = frozenset({"bearer", "basic", "token", "digest", "negotiate", "apikey", "ssws", "hmac", "ntlm"})
-_SQL_PW = re.compile(r"""(?i)(?<![\w])(?:identified[ \t]++by|with[ \t]++(?:encrypted[ \t]++)?password|"""
-                     r"""password[ \t]++(?=['"]))[ \t]*+(?:(?P<qq>['"])(?P<q>[^'"\r\n]{1,256}+)(?P=qq)|"""
+# (MySQL also names the auth plugin: IDENTIFIED WITH plugin BY 'pw' / AS 'stored hash', which logs in as well;
+# SET PASSWORD [FOR user] = 'pw' or = PASSWORD('pw'); N'...' is SQL Server's Unicode string literal)
+_SQL_PW = re.compile(r"""(?i)(?<![\w])(?:identified[ \t]++by|with[ \t]++(?:encrypted[ \t]++)?password(?:[ \t]*+=(?=[ \t]*+N['"]))?|"""
+                     r"""identified[ \t]++with[ \t]++['"`]?[\w\-]{1,64}+['"`]?[ \t]++(?:by|as)|"""
+                     r"""set[ \t]++password[ \t]++(?:for[ \t]++[^=;\r\n]{1,128}+)?=[ \t]*+"""
+                     r"""(?:(?:old_)?password[ \t]*+\([ \t]*+)?(?=N?['"])|"""
+                     r"""password[ \t]++(?=['"]))[ \t]*+N?(?:(?P<qq>['"])(?P<q>[^'"\r\n]{1,256}+)(?P=qq)|"""
                      r"""(?P<v>[^\s;'"]++))""")
 # key=value pairs embedded in literals, config values, comments and prose (query strings, cookies, k=v lines)
 _KV_PAIR = re.compile(r"""(?<![\w.\-%$])(?P<k>[A-Za-z_][\w.\-]{0,60}+)[ \t]*+=[ \t]*+(?P<v>[^;&\s"'`,)\]}<>(\[{]{4,}+)""")
 _KV_TIGHT = re.compile(r"""(?<![\w.\-%$:/])(?P<k>[A-Za-z_][\w.\-]{0,60}+):(?P<v>[^\s:/;'"`,)\]}<>{(\[]{8,}+)""")
+# the same query pairs percent-encoded once more (``k%3Dv%26k2%3Dv2``: an OAuth 1.0 signature base string, a query
+# nested in a redirect parameter): '=' is %3D and '&' is %26. Only values made of unreserved characters (RFC 3986),
+# ended by an encoded or plain '&' or by a character that cannot be part of the query, so the source span is the value.
+_KV_PCT = re.compile(r"""(?:(?<=%26)|(?<=%3[Ff])|(?<![\w.\-%$]))(?P<k>[A-Za-z_][\w.\-]{0,60}+)%3[Dd]"""
+                     r"""(?P<v>[A-Za-z0-9._~\-]{4,256}+)(?=%26|&|[^A-Za-z0-9._~%\-]|$)""")
 _QARRAY = re.compile(r"""\[[ \t]*+((?:"[^"\\\r\n]{4,256}+"[ \t]*+,[ \t]*+){0,15}+"[^"\\\r\n]{4,256}+")[ \t]*+\]""")
 _QELEM = re.compile(r'"([^"]*)"')
 _KV_COLON = re.compile(r"""[ \t]*+(?P<k>[A-Za-z_][\w.\-]{0,60}+)[ \t]*+:[ \t]++(?P<v>[^\s;'"`,]{4,}+)[ \t]*+$""")
@@ -448,6 +458,10 @@ def _pairs(fi: FileInfo, lo: int, hi: int, out: list, code_gap: bool) -> None:
             if not code_gap and not (_valueish(v) or credential_stem(m.group("k"))):
                 continue
             out.append(_cand(fi, s, e, "generic", "G1", ident=m.group("k")))
+    if not code_gap and text.find("%3", lo, hi) >= 0:
+        for m in _KV_PCT.finditer(text, lo, hi):
+            s, e = m.span("v")
+            out.append(_cand(fi, s, e, "generic", "G1", ident=m.group("k")))
 
 
 def _g1_gaps(fi: FileInfo, idx: TokIndex, out: list, w: Watch) -> None:
@@ -519,6 +533,23 @@ _SCHEME_BEFORE = re.compile(r"[A-Za-z][A-Za-z0-9+.\-]{0,30}$")
 _DSN = re.compile(r"""(?<![\w.\-])(?P<user>[\w.\-]{1,64}+):(?P<pw>[^\s@'"`/]{1,128}+)@(?:tcp|unix|udp)\(""")
 _CURL_U = re.compile(r"""(?<![\w\-])(?:-u|--user|--proxy-user)(?:[ \t]++|=)["']?(?P<user>[^\s:'"]{1,128}+):"""
                      r"""(?P<pw>[^\s'"]{1,256}+)""")
+# curl's other spellings of the same pairs: -U is --proxy-user, short options take their argument attached
+# (-uNAME:PW), and --cert / -E / --proxy-cert take CERTFILE:PASSWORD (the file part names a file: it has a dot
+# or a slash, which also keeps grep -E 'a:b' and Windows drive letters out)
+_CURL_U2 = re.compile(r"""(?<![\w\-])(?:-[uU](?=[^\s\-])|-U[ \t]++)["']?(?P<user>[^\s:'"]{1,128}+):"""
+                      r"""(?P<pw>[^\s'"]{1,256}+)""")
+_CURL_CERT = re.compile(r"""(?<![\w\-])(?:-E|--cert|--proxy-cert)(?:[ \t]++|=)["']?(?P<f>[^\s:'"]{1,200}+)"""
+                        r""":(?P<pw>[^\s'"]{1,256}+)""")
+_XML_ENT_TAIL = re.compile(r"&(?:quot|apos|#34|#39);?\Z")
+# libcurl's own option names for a password or a bearer token, as passed to curl_easy_setopt / curl_setopt
+# (C, PHP: CURLOPT_X) or pycurl (pycurl.X, c.setopt(c.X, ...)) with a literal: the literal is the password.
+# (USERPWD's NAME:PASSWORD pair stays with the other generators: measured, its pairs cost more sample accounts
+# than they saved.)
+_CURLOPT = re.compile(r"""(?:(?<![\w])CURLOPT_|(?<![\w])pycurl\.|\.setopt\([ \t]*+\w{1,40}+\.)"""
+                      r"""(?P<opt>PROXYPASSWORD|PASSWORD|KEYPASSWD|SSLKEYPASSWD|SSLCERTPASSWD|"""
+                      r"""PROXY_KEYPASSWD|PROXY_SSLKEYPASSWD|PROXY_SSLCERTPASSWD|TLSAUTH_PASSWORD|"""
+                      r"""PROXY_TLSAUTH_PASSWORD|XOAUTH2_BEARER)(?![\w])[ \t]*+(?:,|=>)[ \t]*+[LNu]?"""
+                      r"""(?P<q>["'])(?P<v>[^"'\r\n]{1,512}+)(?P=q)""")
 _NETRC = re.compile(r"""(?<![\w\-])(?:password|passwd)[ \t]++(?P<pw>[^\s'"]++)""")
 _PGPASS = re.compile(r"""(?m)^(?P<h>[^:\s#]{1,253}+):(?P<p>[0-9]{1,5}+|\*):(?P<d>[^:\s]{1,128}+):"""
                      r"""(?P<u>[^:\s]{1,128}+):(?P<pw>[^\s]{1,256}+)[ \t]*$""")
@@ -546,6 +577,17 @@ def _curl_command(text: str, pos: int) -> bool:
             return True
         ls = ps
     return False
+
+
+def _after_pipe(text: str, pos: int) -> bool:
+    """The flag follows curl on its line, but behind a pipe or a command separator: it belongs to the next
+    command (curl ... | grep -E 'a.b:c')."""
+    ls = text.rfind("\n", 0, pos) + 1
+    seg = text[ls:pos]
+    m = None
+    for m in _CURL_CMD.finditer(seg):
+        pass
+    return m is not None and any(x in re.sub(r"&#?\w{1,8};", "", seg[m.end():]) for x in ("|", ";", "&&"))
 
 
 def _g4(fi: FileInfo, idx: TokIndex, out: list, w: Watch) -> None:
@@ -576,8 +618,28 @@ def _g4(fi: FileInfo, idx: TokIndex, out: list, w: Watch) -> None:
     if "-u" in text or "--user" in text or "--proxy-user" in text:
         for m in _CURL_U.finditer(text):
             s, e = m.span("pw")
+            tail = _XML_ENT_TAIL.search(text, s, e)
+            e -= len(tail.group()) if tail else 0
             if e - s >= 1 and _curl_command(text, m.start()):
                 out.append(_cand(fi, s, e, "url_cred", "G4", ident="password", role="cli_arg"))
+    if "-u" in text or "-U" in text or "-E" in text or "-cert" in text:
+        for rx in (_CURL_U2, _CURL_CERT):
+            for m in rx.finditer(text):
+                if not w.ok():
+                    return
+                s, e = m.span("pw")
+                tail = _XML_ENT_TAIL.search(text, s, e)
+                e -= len(tail.group()) if tail else 0
+                if rx is _CURL_CERT and not ("." in m.group("f") or "/" in m.group("f")):
+                    continue
+                if e - s >= 1 and _curl_command(text, m.start()) and not _after_pipe(text, m.start()):
+                    out.append(_cand(fi, s, e, "url_cred", "G4", ident="password", role="cli_arg"))
+    if "CURLOPT_" in text or "setopt" in text or "pycurl." in text:
+        for m in _CURLOPT.finditer(text):
+            if not w.ok():
+                return
+            s, e = m.span("v")
+            out.append(_cand(fi, s, e, "url_cred", "G4", ident="password"))
     netrc = "netrc" in fi.rel.lower()
     if netrc or "machine " in text:
         for m in _NETRC.finditer(text):

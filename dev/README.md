@@ -83,3 +83,24 @@ Fold D is the holdout: tools print only aggregated numbers for it, never values 
 - Keep frozen trees, agent copies and tools under `results/work/` (git-ignored); the system temp folder is
   emptied by a restart.
 - `dev/eval/explain.py <path> <<< text` traces invented input through candidates and rules; `dev/eval/compliance.py` checks that no labelled dev value, repo id or forbidden dependency is in the code or tests.
+- **Stand-ins do not keep the shape of a value** (`surrogates.Factory.fps`): letters and digits are drawn from
+  the union of the classes the value uses, so a capital does not stay a capital in its place; free-form
+  credentials (passwords) also change length by a character or two and their punctuation moves (`! ? ^ ~ + - _ *`;
+  `$ # @ % & |` stay next to what follows them, separators and escapes stay where they are, no sign ever leads).
+  Hex keys, numbers, typed values and kept prefixes keep their format; an unquoted value keeps the class of its
+  first character. Before, `Abc12!` became `Xyz89!`: same length, same class in every place, same sign at the end.
+- **Time schedule** (`util.Deadline`): last Mellum2 request at T0+190 s, finalisation at T0+220 s, output written
+  by T0+250 s. A full run with Mellum2 had its slowest repos at 250-264 s under the schedule that ended 30 s
+  later; a repo over the 300 s limit loses every secret, a shorter model phase only masks a few more values.
+- **Not built: stricter release of large clusters.** Requiring three of three SAFE verdicts for clusters with
+  many members cost more than the plain majority on the recorded answers (558-686 against 464 on A-C): large
+  clusters are almost always harmless values (15 clusters of 10 or more members: weight 1, damage 225).
+- **Category round** (five analysts, each patch re-measured; reports in `results/work/round6_result.json`): a short
+  token written as `"abc" + "123"` on one line is one credential (`split_literal`); a long value after `NTLM` /
+  `Negotiate` and the NTLMSSP message header are credentials in transit (`auth_exchange`); names that run `salt`
+  or `nonce` together with other words count as weak credential names; a URL host with four or more labels under
+  a TLD that does not exist is private DNS; an AWS key-id shape under a metadata name is not metadata; string
+  literals passed to libcurl password options, `curl -U`, `--cert file:pw`, more SQL password statements and
+  `name%3Dvalue` pairs became candidates. Oracle on all 236 repos 97.56 -> 97.70, without Mellum2 92.95 -> 93.07.
+  Left alone on purpose: short pronounceable values under disguised field names (more than 99 % of that shape is
+  not a secret, and naming the disguise fields would fit the benchmark), dictionary words under password names.

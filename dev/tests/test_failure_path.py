@@ -97,7 +97,7 @@ def test_detector_returns_garbage_is_not_an_empty_finding(tmp_path, monkeypatch)
 
 @pytest.mark.parametrize("strict", [False, True])
 def test_expired_deadline(tmp_path, monkeypatch, strict):
-    """The detector misses T0+250: run_sanitize (cli.main would os._exit with the worker still running)."""
+    """The detector misses the finalisation time: run_sanitize (cli.main would os._exit with the worker still running)."""
     monkeypatch.setattr(pipeline, "detect", lambda files, deadline, judge=None, progress=None: time.sleep(20))
     if strict:
         monkeypatch.setenv("GATEWAY_STRICT", "1")
