@@ -114,3 +114,36 @@ Fold D is the holdout: tools print only aggregated numbers for it, never values 
   in its changelog. Under the label oracle the repo now loses 40 of 7 300 weight and 112 of 6 288 decoys; what
   is left depends on the model (about 300 values in tier H) and on the labels themselves (`Key = <hex>` is a
   secret in most of its files and a decoy in a few).
+
+## Three ideas that the measurements rejected (so nobody tries them again)
+
+- **Verdicts without thinking as extra votes.** Without its thinking phase Mellum2 is right on 50 to 68 % of the
+  tier-H clusters and says SECRET far too often (cost 1767-2621 against 1238 for one thinking verdict on 2 854
+  clusters). As second and third vote next to one thinking verdict it makes things worse (1408-1953); added to the
+  three thinking verdicts it changes nothing (1048-1170 against 1053). It stays what it was: the overflow answer
+  for values the thinking budget cannot reach, where the alternative is masking them all (cost about 3 700).
+- **Vote thresholds per class.** Fitted on folds A-C they cost more on D (622 against 579 for the plain majority),
+  fitted on D more on A-C (503 against 464); no class moved the same way on both. Overfitting by construction.
+- **Asking the model about classes the rules keep.** No kept class has enough real leaks for it: the best ratio
+  of leaked weight to the damage a question would risk is 0.06, and asking only pays above about 0.1.
+- A larger share of the token limit would buy two more vote pairs per large repo at best (the parallel slots and
+  the time bind first); not worth the risk of being throttled when several repos share the key.
+
+## Second review (after the surrogate, voting and rule rounds)
+
+Eight reproduced findings, all fixed, regressions in `dev/tests/test_review2_fixes.py`: a literal nested inside
+another one (JSON in a string) was chained with it as if they were neighbours, which left the credential in clear
+in `.js` files and masked the JSON keys elsewhere; a plain list of numbers between 48 and 122 counted as a word
+spelled in character codes; a host followed by `/vN` counted as a Kubernetes API group before the checks for
+internal hosts; a short Bearer token was masked together with the word "Bearer"; a libcurl password ended at an
+escaped quote; a tag stand-in could repeat a short masked value in its counter; further votes took the limiter's
+tokens before the last first verdicts were asked; a refused request (429, 5xx) kept its token estimate charged.
+
+Numbers after these fixes, real scorer: all 236 repos without Mellum2 93.25, through the Docker image without
+network 93.25, upper bound with perfect verdicts 97.75 (folds A-C 98.02, D 97.28). On the 60-repo sample with
+Mellum2: 96.78 when replayed against the answers saved by the run before the fixes (about 10 % of the requests
+had changed and were masked for lack of an answer; the run before the fixes had 96.61).
+
+**When Mellum2 does not answer at all** (measured by accident, the server was down for a whole run): 95.04 on
+the same sample (recall 0.989, precision 0.915), integrity 1.0, no failed repo. A server that hangs instead of
+refusing costs time: every repo then runs to the end of the question budget, about 215 s, the slowest 222 s.

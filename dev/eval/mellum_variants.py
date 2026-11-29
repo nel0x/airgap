@@ -101,4 +101,9 @@ VARIANTS = {
     "ctx3_mt": {"build": _with_context(3), "max_tokens": _big},
     "ctx5_mt": {"build": _with_context(5), "max_tokens": _big},
     "ctx3_pw": {"build": _ctx_note(3, _PW_NOTE), "max_tokens": _big},
+    # without the thinking phase: about 1 s and 20 output tokens per request
+    "nothink_ctx3": {"build": _with_context(3), "think": False},
+    "nothink_ctx5": {"build": _with_context(5), "think": False},
+    "nothink_b1": {"build": _base, "think": False, "batch": 1},
+    "nothink_ctx5_b1": {"build": _with_context(5), "think": False, "batch": 1},
 }

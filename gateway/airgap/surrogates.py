@@ -380,7 +380,14 @@ class Factory:
         if self.style == "tag" or len(value) < MIN_FPS_LEN:
             # a format-preserving surrogate of a few characters ("A", "k7") occurs all over the corpus and inside
             # every other surrogate, so restore could never tell it apart: very short values always get a tag
-            return _Draw(self._tag_text(info.kind), n_random=4, fixed_run=99, typed=True)
+            # the tag's counter and salt are checked like any other stand-in: "0003" must not come back as the
+            # counter of the next value's tag
+            d = _Draw(self._tag_text(info.kind), n_random=4, fixed_run=99, typed=True)
+            for _ in range(MAX_TRIES):
+                if self._ok_local(value, info, d):
+                    break
+                d = _Draw(self._tag_text(info.kind), n_random=4, fixed_run=99, typed=True)
+            return d
         gen = self._generator(value, info)
         for _ in range(MAX_TRIES):
             try:
