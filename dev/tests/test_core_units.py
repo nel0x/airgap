@@ -123,24 +123,63 @@ def _fac(*texts, seed="s"):
     return surrogates.Factory([fi(f"f{i}.txt", t) for i, t in enumerate(texts)], seed=seed)
 
 
-def test_fps_preserves_classes_and_escapes():
+def test_fps_keeps_alphabet_and_escapes_but_not_the_shape():
+    """The stand-in uses the classes of the value (upper, lower, digits) and keeps structure characters and
+    escapes where they are; which position holds a capital or a digit is drawn anew."""
     fac = _fac("")
     v = r"Kx7#mPq2!\n\x41-ÄöÜ"
-    d = fac.fps(v)
-    s = d.text
-    assert len(s) == len(v)
-    for i, (a, b) in enumerate(zip(v, s)):
-        if 9 <= i < 15:                                   # escapes: checked below
-            continue
-        if a.isascii() and a.isupper():
-            assert b.isascii() and b.isupper()
-        elif a.isascii() and a.islower():
-            assert b.isascii() and b.islower()
-        elif a.isdigit():
-            assert b.isdigit()
-    assert s[3] == "#" and s[8] == "!" and s[9:11] == "\\n" and s[11:13] == "\\x" and s[15] == "-"
-    assert re.fullmatch(r"[2-7][0-9a-f]", s[13:15])
-    assert all(c.isalpha() and not c.isascii() for c in s[16:])
+    shapes = set()
+    for _ in range(20):
+        s = fac.fps(v).text
+        assert len(s) == len(v)
+        assert s[3] == "#" and s[8] == "!" and s[9:11] == "\\n" and s[11:13] == "\\x" and s[15] == "-"
+        assert re.fullmatch(r"[2-7][0-9a-f]", s[13:15])
+        assert all(c.isalpha() and not c.isascii() for c in s[16:])
+        free = s[:3] + s[4:8]
+        assert free.isascii() and free.isalnum()
+        assert any(c.isupper() for c in free) and any(c.islower() for c in free) and any(c.isdigit() for c in free)
+        shapes.add("".join("U" if c.isupper() else "L" if c.islower() else "D" for c in free))
+    assert "ULDLUUD"[:7] not in shapes or len(shapes) > 5      # the value's own shape is avoided
+    assert len(shapes) >= 10
+
+
+def _info(**kw):
+    return surrogates._Info(kind="credential", **kw)
+
+
+def test_password_stand_in_varies_length_shape_and_punctuation_place():
+    fac = _fac("")
+    for v in ("Bew34!", "Summer2024!", "Tr0ub4dor&3", "my-secret-value"):
+        outs = [fac._fps_draw(v, _info()).text for _ in range(60)]
+        assert v not in outs and len(set(outs)) >= 55
+        assert len({len(o) for o in outs}) >= 2                               # not always the length of the value
+        marks = sorted(c for c in v if not c.isalnum())
+        assert all(sorted(c for c in o if not c.isalnum()) == marks for o in outs)   # same signs, no new ones
+        assert all(o[0].isalnum() for o in outs)                                  # never a leading sign
+        if any(c in "!-" for c in v):
+            first = v.index("!") if "!" in v else v.index("-")
+            assert len({o.index(v[first]) for o in outs}) >= 3                     # the sign moves
+        shape = lambda t: "".join("U" if c.isupper() else "L" if c.islower() else "D" if c.isdigit() else c for c in t)
+        assert sum(shape(o) == shape(v) for o in outs) <= 2
+
+
+def test_stand_in_keeps_what_has_a_format():
+    fac = _fac("")
+    for _ in range(30):
+        assert re.fullmatch(r"[0-9a-f]{32}", fac._fps_draw("a1b2c3d4e5f60718293a4b5c6d7e8f90", _info()).text)
+        assert re.fullmatch(r"\d{6}", fac._fps_draw("483920", _info()).text)
+        assert re.fullmatch(r"sk_live_[A-Za-z0-9]{20}", fac._fps_draw("sk_live_9aF3kQ7mZx2LpT8vB4nR", _info()).text)
+        assert re.fullmatch(r"[A-Za-z0-9]{24}", fac._fps_draw("kZ8qW2nX7vB4mL9pR3tY6uH1", _info()).text)   # a key
+        assert re.fullmatch(r"[A-Za-z0-9]{4}:[A-Za-z0-9]{8}", fac._fps_draw("user:Geheim99", _info()).text)
+        t = fac._fps_draw("pa$$w0rd!", _info()).text
+        assert "$$" in t and t.count("$") == 2                    # $ # @ % & | keep their place and neighbours
+
+
+def test_unquoted_stand_in_keeps_the_class_of_its_first_character():
+    fac = _fac("")
+    for _ in range(40):
+        assert fac._fps_draw("Bew34xyz", _info(unquoted=True)).text[0].isalpha()
+        assert fac._fps_draw("7even11abc", _info(unquoted=True)).text[0].isdigit()
 
 
 def test_fps_hex_and_unquoted_number():

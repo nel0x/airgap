@@ -1,6 +1,6 @@
 """Command line: ``sanitize`` and ``restore`` (spec 10, 11).
 
-Time is measured from process start (T0): detection must hand over by T0 + 250 s, otherwise the run
+Time is measured from process start (T0): detection must hand over by T0 + 220 s, otherwise the run
 continues with whatever it has, and every later stage checks the same deadline.
 
 A failed detector never publishes the input silently. Detection reports an outcome (completed | failed |
@@ -254,7 +254,7 @@ def _fallback_scan(files, cap_s: float):
 
 
 def _fallback_cap(deadline: Deadline) -> float:
-    """Own small time cap, inside the reserve between finalisation (T0+250) and the audit's repair margin."""
+    """Own small time cap, inside the reserve between finalisation (T0+220) and the audit's repair margin."""
     return min(env_float("GATEWAY_FALLBACK_S", 8.0), max(1.0, deadline.left() - 26.0))
 
 

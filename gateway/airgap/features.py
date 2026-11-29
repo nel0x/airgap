@@ -252,6 +252,8 @@ def ident_semantics(orig: str) -> tuple[str, bool, tuple[str, ...]]:
         if any(w in KEY_NEG_QUALIFIERS for w in words):
             return "neutral", False, words
         return "cred_weak", True, words
+    if any("salt" in w or "nonce" in w for w in words):
+        return "cred_weak", True, words           # run-together names: pwsalt, authnonce, noncesalt
     if compact in CRYPTO_PUBLIC_FIELDS or last in ("iv", "aad", "plaintext", "ciphertext"):
         return "crypto_public", False, words
     if any(w in HASH_WORDS for w in words):
